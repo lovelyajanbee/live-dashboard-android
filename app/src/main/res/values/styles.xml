@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.LiveDashboard" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:statusBarColor">#f4f6f9</item>
+        <item name="android:navigationBarColor">#f4f6f9</item>
+    </style>
+</resources>
