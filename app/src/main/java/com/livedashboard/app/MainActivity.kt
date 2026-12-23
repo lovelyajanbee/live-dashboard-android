@@ -1,7 +1,6 @@
 package com.livedashboard.app
 
 import android.annotation.SuppressLint
-import android.net.Uri
 import android.os.Bundle
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
@@ -11,7 +10,6 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
-import androidx.webkit.WebViewAssetLoader
 import org.json.JSONObject
 import java.util.concurrent.Executors
 
@@ -36,38 +34,65 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun mimeFor(path: String): String = when {
+        path.endsWith(".html") -> "text/html"
+        path.endsWith(".css") -> "text/css"
+        path.endsWith(".js") -> "application/javascript"
+        path.endsWith(".json") -> "application/json"
+        path.endsWith(".csv") -> "text/csv"
+        path.endsWith(".svg") -> "image/svg+xml"
+        path.endsWith(".png") -> "image/png"
+        else -> "application/octet-stream"
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         router = LocalApiRouter(applicationContext)
 
+        WebView.setWebContentsDebuggingEnabled(true)
         webView = WebView(this)
         setContentView(webView)
 
         val settings = webView.settings
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
-        settings.databaseEnabled = true
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         settings.builtInZoomControls = false
 
-        val assetLoader = WebViewAssetLoader.Builder()
-            .addPathHandler("/www/", WebViewAssetLoader.AssetsPathHandler(this))
-            .build()
-
         webView.addJavascriptInterface(AndroidBridge(), "AndroidBridge")
         webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                return request.url.host != "appassets.androidplatform.net"
+            }
+
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                 val uri = request.url
                 if (uri.host == "appassets.androidplatform.net") {
                     val p = uri.path ?: "/"
-                    val mapped = when {
-                        p == "/" || p == "/index.html" -> "/www/index.html"
-                        p == "/history" || p == "/history.html" -> "/www/history.html"
-                        p.startsWith("/www/") -> p
-                        else -> "/www$p"
+                    val assetPath = when {
+                        p == "/" || p == "/index.html" || p == "/www/index.html" -> "www/index.html"
+                        p == "/history" || p == "/history.html" || p == "/www/history.html" -> "www/history.html"
+                        p.startsWith("/www/") -> p.removePrefix("/")
+                        else -> "www/${p.removePrefix("/")}"
                     }
-                    return assetLoader.shouldInterceptRequest(Uri.parse("https://appassets.androidplatform.net$mapped"))
+                    if (assetPath.contains("..")) {
+                        return WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", emptyMap(), "".byteInputStream())
+                    }
+                    return try {
+                        val stream = assets.open(assetPath)
+                        val headers = mapOf("Access-Control-Allow-Origin" to "*")
+                        WebResourceResponse(mimeFor(assetPath), "utf-8", 200, "OK", headers, stream)
+                    } catch (_: Exception) {
+                        WebResourceResponse(
+                            "text/plain",
+                            "utf-8",
+                            404,
+                            "Not Found",
+                            emptyMap(),
+                            "Not Found: $assetPath".byteInputStream()
+                        )
+                    }
                 }
                 return super.shouldInterceptRequest(view, request)
             }
