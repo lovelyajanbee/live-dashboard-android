@@ -86,19 +86,37 @@ class LocalApiRouter(private val ctx: Context) {
         }
 
         val loaded = fno.filter { it in mapped }
-        val cachedPd = if (targetMode == "upstox") loadPrevCache() else emptyMap()
+        val cachedPd = if (targetMode == "upstox") loadPrevCache().toMutableMap() else hashMapOf()
+        val restoredCandles = hashMapOf<String, List<Bar>>()
+        if (targetMode == "upstox") {
+            try {
+                val latestDay = db.listDates().firstOrNull()
+                if (latestDay != null) {
+                    val (savedBars, savedPrev) = db.loadDayBars(latestDay)
+                    val loadedSet = loaded.toHashSet()
+                    for ((s, bars) in savedBars) {
+                        if (s in loadedSet && bars.isNotEmpty()) restoredCandles[s] = bars
+                    }
+                    for ((s, ph) in savedPrev) {
+                        if (s in loadedSet && !cachedPd.containsKey(s)) cachedPd[s] = ph
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
         synchronized(stateLock) {
             mode = targetMode
             upstoxProvider = client
             keys = mapped
             symbols = loaded
             candles.clear()
+            candles.putAll(restoredCandles)
             ltp.clear()
             prevHl.clear()
             prevHl.putAll(cachedPd)
             optCache.clear()
             pdTotal = loaded.size
-            pdLoaded = 0
+            pdLoaded = loaded.count { cachedPd.containsKey(it) }
             lastCandleSync = null
             lastLtpSync = null
             lastError = initErr
@@ -139,7 +157,7 @@ class LocalApiRouter(private val ctx: Context) {
     private var lastSyncedBucket: Int = -1
 
     private fun startScheduler() {
-        bgPool.submit { fullSync() }
+        bgPool.submit { if (mode != "upstox" || isFetchEnabled()) fullSync() }
         scheduler.scheduleAtFixedRate({
             try {
                 val now = ZonedDateTime.now(MarketDb.IST)
@@ -147,7 +165,7 @@ class LocalApiRouter(private val ctx: Context) {
                 val nxtMin = (now.minute / 5) * 5 + 5
                 val nxt = now.withMinute(0).withSecond(5).withNano(0).plusMinutes(nxtMin.toLong())
                 nextSyncAt = nxt.toString()
-                if (marketOpen(now) && tokenError == null && curBucket != lastSyncedBucket && now.second >= 5) {
+                if (marketOpen(now) && tokenError == null && (mode != "upstox" || isFetchEnabled()) && curBucket != lastSyncedBucket && now.second >= 5) {
                     lastSyncedBucket = curBucket
                     fullSync()
                 }
@@ -174,7 +192,9 @@ class LocalApiRouter(private val ctx: Context) {
             } else {
                 mockProvider.intraday5m(sym)
             }
-            candles[sym] = bars
+            if (bars.isNotEmpty() || candles[sym].isNullOrEmpty()) {
+                candles[sym] = bars
+            }
         } catch (e: TokenRejectedError) {
             tokenError = e.message; lastError = e.message; return
         } catch (e: Exception) {
@@ -204,6 +224,7 @@ class LocalApiRouter(private val ctx: Context) {
     }
 
     private fun syncLtp() {
+        if (mode == "upstox" && !isFetchEnabled()) return
         val syms = symbols
         if (syms.isEmpty() || tokenError != null) return
         val prov = upstoxProvider
@@ -224,6 +245,7 @@ class LocalApiRouter(private val ctx: Context) {
     }
 
     private fun fullSync() {
+        if (mode == "upstox" && !isFetchEnabled()) return
         if (!syncRunning.compareAndSet(false, true)) return
         try {
             tokenError = null
@@ -256,6 +278,7 @@ class LocalApiRouter(private val ctx: Context) {
     private fun defaultPrefs(): JSONObject = JSONObject().apply {
         put("theme", "light")
         put("auto_refresh", true)
+        put("fetch_enabled", true)
         put("alerts", JSONObject().apply {
             put("enabled", false); put("sound", false); put("desktop", false); put("condition", "aligned_last")
         })
@@ -324,11 +347,14 @@ class LocalApiRouter(private val ctx: Context) {
         return (if (s > e) 9 * 60 + 15 else s) to e
     }
 
+    private fun isFetchEnabled(): Boolean = getPrefs().optBoolean("fetch_enabled", true)
+
     private fun buildStateJson(): JSONObject {
         val sbTok = (db.getKv("upstox_sandbox_token") ?: "").trim()
         return JSONObject().apply {
             put("mode", mode)
             put("serverless", false)
+            put("fetch_enabled", isFetchEnabled())
             put("has_token", !(db.getKv("upstox_token") ?: "").isBlank())
             put("has_sandbox_token", sbTok.isNotEmpty())
             put("sandbox_storage", if (sbTok.isNotEmpty()) "android_local" else "none")
@@ -465,9 +491,31 @@ class LocalApiRouter(private val ctx: Context) {
                     put("ok", true); put("prefs", getPrefs())
                 }.toString()
 
-                path == "/api/prefs" && method == "POST" -> 200 to JSONObject().apply {
-                    put("ok", true); put("prefs", updatePrefs(body))
-                }.toString()
+                path == "/api/prefs" && method == "POST" -> {
+                    val wasEnabled = isFetchEnabled()
+                    val saved = updatePrefs(body)
+                    val nowEnabled = saved.optBoolean("fetch_enabled", true)
+                    if (!wasEnabled && nowEnabled && mode == "upstox") {
+                        bgPool.submit { fullSync() }
+                    }
+                    200 to JSONObject().apply {
+                        put("ok", true); put("prefs", saved); put("state", buildStateJson())
+                    }.toString()
+                }
+
+                path == "/api/settings/fetch" -> {
+                    val enabled = body.optBoolean("enabled", true)
+                    val saved = updatePrefs(JSONObject().apply { put("fetch_enabled", enabled) })
+                    if (enabled && mode == "upstox") {
+                        bgPool.submit { fullSync() }
+                    }
+                    200 to JSONObject().apply {
+                        put("ok", true)
+                        put("fetch_enabled", enabled)
+                        put("prefs", saved)
+                        put("state", buildStateJson())
+                    }.toString()
+                }
 
                 path == "/api/settings/upstox" -> {
                     val tok = body.optString("token").trim()
@@ -575,7 +623,7 @@ class LocalApiRouter(private val ctx: Context) {
                         "0" -> false; "1" -> true; else -> prefs.optBoolean("chart_prev_session", true)
                     }
                     val curKey = keys[sym] ?: sym
-                    if (candles[sym].isNullOrEmpty() && tokenError == null) {
+                    if (candles[sym].isNullOrEmpty() && tokenError == null && (mode != "upstox" || isFetchEnabled())) {
                         syncOneSymbol(sym, curKey, fetchPd = !prevHl.containsKey(sym))
                     }
                     val bars = candles[sym] ?: emptyList()
@@ -589,7 +637,7 @@ class LocalApiRouter(private val ctx: Context) {
                     if (includePrev && bars.isNotEmpty()) {
                         val curDay = Instant.ofEpochSecond(bars.last().ts).atZone(MarketDb.IST).toLocalDate().toString()
                         var prevBars = db.loadPrevSessionBars(sym, curDay)
-                        if (prevBars.isEmpty() && mode == "upstox" && upstoxProvider != null) {
+                        if (prevBars.isEmpty() && mode == "upstox" && isFetchEnabled() && upstoxProvider != null) {
                             try {
                                 val daily = upstoxProvider!!.daily(curKey, 7)
                                 if (daily.isNotEmpty()) db.storeBars(sym, emptyList(), daily)
@@ -611,8 +659,14 @@ class LocalApiRouter(private val ctx: Context) {
                 }
 
                 path == "/api/refresh" -> {
-                    bgPool.submit { fullSync() }
-                    200 to JSONObject().apply { put("ok", true); put("state", buildStateJson()) }.toString()
+                    if (mode == "upstox" && !isFetchEnabled()) {
+                        200 to JSONObject().apply {
+                            put("ok", true); put("paused", true); put("skipped", "fetch_paused"); put("state", buildStateJson())
+                        }.toString()
+                    } else {
+                        bgPool.submit { fullSync() }
+                        200 to JSONObject().apply { put("ok", true); put("state", buildStateJson()) }.toString()
+                    }
                 }
 
                 path == "/api/options/contracts" -> {
