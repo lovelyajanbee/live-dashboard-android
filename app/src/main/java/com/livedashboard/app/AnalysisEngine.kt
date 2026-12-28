@@ -12,7 +12,7 @@ import kotlin.math.min
 import kotlin.math.round
 
 object AnalysisEngine {
-    const val CALC_VER = 4
+    const val CALC_VER = 5
     private const val CANDLE_SECS = 300L
     private val FIRST_START = 9 * 60 + 15
     private val FIRST_END = 9 * 60 + 30
@@ -174,7 +174,33 @@ object AnalysisEngine {
         )
         val c15 = if (c15Ready) bars15.last().close else null
         val post15Pct = if (c15 != null && c15 != 0.0) r2((lastC - c15) / c15 * 100.0) else null
-        val gradualScore = if (post15Pct != null) r2(abs(post15Pct)) else 0.0
+        val dirHint = firstSide ?: cbSide
+        val gradualScore = if (c15 != null && c15 != 0.0) {
+            val after15 = bars.filter { hmMins(it.ts) >= FIRST_END }
+            var best = 0.0
+            when (dirHint) {
+                "up" -> {
+                    for (b in after15) best = max(best, (b.high - c15) / c15 * 100.0)
+                    if (after15.isNotEmpty() || (livePx != null && livePx > 0.0)) {
+                        best = max(best, (lastC - c15) / c15 * 100.0)
+                    }
+                }
+                "down" -> {
+                    for (b in after15) best = max(best, (c15 - b.low) / c15 * 100.0)
+                    if (after15.isNotEmpty() || (livePx != null && livePx > 0.0)) {
+                        best = max(best, (c15 - lastC) / c15 * 100.0)
+                    }
+                }
+                else -> {
+                    for (b in after15) {
+                        best = max(best, (b.high - c15) / c15 * 100.0)
+                        best = max(best, (c15 - b.low) / c15 * 100.0)
+                    }
+                    if (post15Pct != null) best = max(best, abs(post15Pct))
+                }
+            }
+            r2(best)
+        } else 0.0
 
         return JSONObject().apply {
             put("symbol", sym)

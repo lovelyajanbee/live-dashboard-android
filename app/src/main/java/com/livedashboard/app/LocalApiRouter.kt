@@ -37,6 +37,7 @@ class LocalApiRouter(private val ctx: Context) {
     private val candles = ConcurrentHashMap<String, List<Bar>>()
     private val prevHl = ConcurrentHashMap<String, PrevHl>()
     private val ltp = ConcurrentHashMap<String, Double>()
+    private val scorePeaks = ConcurrentHashMap<String, MutableMap<String, Double>>()
     private val optCache = ConcurrentHashMap<String, Pair<Long, JSONObject>>()
 
     @Volatile private var lastCandleSync: String? = null
@@ -116,6 +117,7 @@ class LocalApiRouter(private val ctx: Context) {
             candles.clear()
             candles.putAll(restoredCandles)
             ltp.clear()
+            scorePeaks.clear()
             prevHl.clear()
             prevHl.putAll(cachedPd)
             optCache.clear()
@@ -632,6 +634,13 @@ class LocalApiRouter(private val ctx: Context) {
                             val closed = bars.filter { nowTs >= it.ts + 300L }
                             val lastBarTs = closed.lastOrNull()?.ts ?: bars.lastOrNull()?.ts
                             val cbTs = if (analyzed.isNull("cb_ts")) null else analyzed.optLong("cb_ts")
+                            val sessDay = if (bars.isNotEmpty()) Instant.ofEpochSecond(bars.last().ts).atZone(MarketDb.IST).toLocalDate().toString() else ""
+                            if (sessDay.isNotEmpty()) {
+                                val peakMap = scorePeaks.getOrPut(sessDay) { ConcurrentHashMap() }
+                                val curScore = round(max(peakMap[s] ?: 0.0, analyzed.optDouble("gradual_score", 0.0)) * 100.0) / 100.0
+                                peakMap[s] = curScore
+                                analyzed.put("gradual_score", curScore)
+                            }
                             analyzed.put("ltp", analyzed.opt("close"))
                             analyzed.put("both_up", pdBrk == "up" && fBrk == "up")
                             analyzed.put("both_down", pdBrk == "down" && fBrk == "down")
