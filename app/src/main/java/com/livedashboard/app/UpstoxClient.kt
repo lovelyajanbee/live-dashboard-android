@@ -80,6 +80,8 @@ class UpstoxClient(private val token: String, ratePerSec: Double = 8.0) {
         if (wait > 0) Thread.sleep(wait)
     }
 
+    private class NonRetryableHttpException(message: String) : RuntimeException(message)
+
     private fun getJson(pathAndQuery: String): JSONObject {
         var lastErr: Exception? = null
         for (attempt in 0 until 4) {
@@ -100,17 +102,43 @@ class UpstoxClient(private val token: String, ratePerSec: Double = 8.0) {
                         throw TokenRejectedError("Upstox token rejected (${r.code}). Update token in Setup.")
                     }
                     val txt = r.body?.string() ?: "{}"
+                    if (r.code in 400..499) {
+                        throw NonRetryableHttpException("HTTP ${r.code}: ${txt.take(160)}")
+                    }
                     if (!r.isSuccessful) throw RuntimeException("HTTP ${r.code}: ${txt.take(160)}")
                     return JSONObject(txt)
                 }
             } catch (e: TokenRejectedError) {
                 throw e
+            } catch (e: NonRetryableHttpException) {
+                throw RuntimeException(e.message)
             } catch (e: Exception) {
                 lastErr = e
                 Thread.sleep(800L * (attempt + 1))
             }
         }
         throw RuntimeException("Failed after retries: ${lastErr?.message}")
+    }
+
+    fun loadCachedInstruments(db: MarketDb, fnoSymbols: List<String>): Triple<Map<String, String>, List<String>, Boolean> {
+        val nowSec = System.currentTimeMillis() / 1000L
+        val cachedTs = db.getKv("inst_ts")?.toLongOrNull() ?: 0L
+        val eqJsonStr = db.getKv("inst_eq")
+        val needsRefresh = eqJsonStr.isNullOrBlank() || (nowSec - cachedTs) > 86400L
+        if (eqJsonStr.isNullOrBlank()) return Triple(emptyMap(), fnoSymbols, true)
+        return try {
+            val mp = JSONObject(eqJsonStr)
+            val out = linkedMapOf<String, String>()
+            val missing = mutableListOf<String>()
+            for (s in fnoSymbols) {
+                val ik = mp.optString(s)
+                if (ik.isNotEmpty()) out[s] = ik else missing.add(s)
+            }
+            keyToSymbol = out.entries.associate { (k, v) -> v to k }
+            Triple(out, missing, needsRefresh)
+        } catch (_: Exception) {
+            Triple(emptyMap(), fnoSymbols, true)
+        }
     }
 
     fun loadInstruments(db: MarketDb, fnoSymbols: List<String>): Pair<Map<String, String>, List<String>> {
@@ -120,69 +148,84 @@ class UpstoxClient(private val token: String, ratePerSec: Double = 8.0) {
         val symSet = fnoSymbols.map { it.uppercase() }.toHashSet()
 
         if (eqJsonStr == null || (nowSec - cachedTs) > 86400L) {
-            val eqMap = JSONObject()
-            val foMap = JSONObject()
-            val req = Request.Builder().url(INSTRUMENTS_URL).build()
-            val gzClient = http.newBuilder().readTimeout(60, TimeUnit.SECONDS).build()
-            gzClient.newCall(req).execute().use { r ->
-                if (!r.isSuccessful) throw RuntimeException("Instrument download failed HTTP ${r.code}")
-                val stream = r.body?.byteStream() ?: throw RuntimeException("Empty instrument stream")
-                GZIPInputStream(stream).use { gz ->
-                    JsonReader(InputStreamReader(gz, StandardCharsets.UTF_8)).use { reader ->
-                        reader.beginArray()
-                        while (reader.hasNext()) {
-                            var seg = ""; var itype = ""; var tsym = ""; var ik = ""
-                            var und = ""; var expStr = ""; var expNum = 0L
-                            var strike = 0.0; var lot = 1
-                            reader.beginObject()
+            try {
+                val eqMap = JSONObject()
+                val foMap = JSONObject()
+                val req = Request.Builder().url(INSTRUMENTS_URL).build()
+                val gzClient = http.newBuilder().readTimeout(60, TimeUnit.SECONDS).build()
+                gzClient.newCall(req).execute().use { r ->
+                    if (!r.isSuccessful) throw RuntimeException("Instrument download failed HTTP ${r.code}")
+                    val stream = r.body?.byteStream() ?: throw RuntimeException("Empty instrument stream")
+                    GZIPInputStream(stream).use { gz ->
+                        JsonReader(InputStreamReader(gz, StandardCharsets.UTF_8)).use { reader ->
+                            reader.beginArray()
                             while (reader.hasNext()) {
-                                when (reader.nextName()) {
-                                    "segment" -> seg = nextStr(reader)
-                                    "instrument_type" -> itype = nextStr(reader)
-                                    "trading_symbol" -> tsym = nextStr(reader)
-                                    "instrument_key" -> ik = nextStr(reader)
-                                    "asset_symbol", "underlying_symbol" -> {
-                                        val v = nextStr(reader)
-                                        if (v.isNotEmpty()) und = v.uppercase()
+                                var seg = ""; var itype = ""; var tsym = ""; var ik = ""
+                                var und = ""; var expStr = ""; var expNum = 0L
+                                var strike = 0.0; var lot = 1
+                                reader.beginObject()
+                                while (reader.hasNext()) {
+                                    when (reader.nextName()) {
+                                        "segment" -> seg = nextStr(reader)
+                                        "instrument_type" -> itype = nextStr(reader)
+                                        "trading_symbol" -> tsym = nextStr(reader)
+                                        "instrument_key" -> ik = nextStr(reader)
+                                        "asset_symbol", "underlying_symbol" -> {
+                                            val v = nextStr(reader)
+                                            if (v.isNotEmpty()) und = v.uppercase()
+                                        }
+                                        "expiry" -> {
+                                            when (reader.peek()) {
+                                                android.util.JsonToken.NUMBER -> expNum = reader.nextLong()
+                                                android.util.JsonToken.NULL -> reader.nextNull()
+                                                else -> expStr = nextStr(reader)
+                                            }
+                                        }
+                                        "strike_price" -> {
+                                            if (reader.peek() == android.util.JsonToken.NULL) reader.nextNull()
+                                            else strike = reader.nextDouble()
+                                        }
+                                        "lot_size", "minimum_lot" -> {
+                                            if (reader.peek() == android.util.JsonToken.NULL) reader.nextNull()
+                                            else {
+                                                val v = reader.nextInt()
+                                                if (v > lot) lot = v
+                                            }
+                                        }
+                                        else -> reader.skipValue()
                                     }
-                                    "expiry" -> {
-                                        if (reader.peek() == android.util.JsonToken.NUMBER) expNum = reader.nextLong()
-                                        else expStr = nextStr(reader)
-                                    }
-                                    "strike_price" -> strike = reader.nextDouble()
-                                    "lot_size", "minimum_lot" -> {
-                                        val v = reader.nextInt()
-                                        if (v > lot) lot = v
-                                    }
-                                    else -> reader.skipValue()
+                                }
+                                reader.endObject()
+                                if (seg == "NSE_EQ" && itype == "EQ" && tsym.isNotEmpty() && ik.isNotEmpty()) {
+                                    eqMap.put(tsym.uppercase(), ik)
+                                } else if (seg == "NSE_FO" && (itype == "CE" || itype == "PE") && ik.isNotEmpty() && (symSet.isEmpty() || und in symSet)) {
+                                    val exp = if (expNum > 100_000_000_000L) {
+                                        Instant.ofEpochMilli(expNum).atZone(MarketDb.IST).toLocalDate().toString()
+                                    } else expStr.take(10)
+                                    val bucket = foMap.optJSONObject(und) ?: JSONObject().also { foMap.put(und, it) }
+                                    bucket.put(ik, JSONObject().apply {
+                                        put("instrument_key", ik)
+                                        put("trading_symbol", tsym)
+                                        put("expiry", exp)
+                                        put("strike_price", strike)
+                                        put("instrument_type", itype)
+                                        put("lot_size", lot)
+                                    })
                                 }
                             }
-                            reader.endObject()
-                            if (seg == "NSE_EQ" && itype == "EQ" && tsym.isNotEmpty() && ik.isNotEmpty()) {
-                                eqMap.put(tsym.uppercase(), ik)
-                            } else if (seg == "NSE_FO" && (itype == "CE" || itype == "PE") && ik.isNotEmpty() && (symSet.isEmpty() || und in symSet)) {
-                                val exp = if (expNum > 100_000_000_000L) {
-                                    Instant.ofEpochMilli(expNum).atZone(MarketDb.IST).toLocalDate().toString()
-                                } else expStr.take(10)
-                                val bucket = foMap.optJSONObject(und) ?: JSONObject().also { foMap.put(und, it) }
-                                bucket.put(ik, JSONObject().apply {
-                                    put("instrument_key", ik)
-                                    put("trading_symbol", tsym)
-                                    put("expiry", exp)
-                                    put("strike_price", strike)
-                                    put("instrument_type", itype)
-                                    put("lot_size", lot)
-                                })
-                            }
+                            reader.endArray()
                         }
-                        reader.endArray()
                     }
                 }
+                if (eqMap.length() > 0) {
+                    eqJsonStr = eqMap.toString()
+                    db.setKv("inst_eq", eqJsonStr)
+                    db.setKv("inst_fo", foMap.toString())
+                    db.setKv("inst_ts", nowSec.toString())
+                }
+            } catch (e: Exception) {
+                if (eqJsonStr.isNullOrBlank()) throw e
             }
-            eqJsonStr = eqMap.toString()
-            db.setKv("inst_eq", eqJsonStr)
-            db.setKv("inst_fo", foMap.toString())
-            db.setKv("inst_ts", nowSec.toString())
         }
 
         val mp = JSONObject(eqJsonStr)
@@ -212,10 +255,18 @@ class UpstoxClient(private val token: String, ratePerSec: Double = 8.0) {
         return list
     }
 
-    fun intraday5m(key: String): List<Bar> {
+    fun intraday5m(key: String, fallbackIfEmpty: Boolean = false): List<Bar> {
         val enc = URLEncoder.encode(key, "UTF-8").replace("+", "%20")
         val j = getJson("/v3/historical-candle/intraday/$enc/minutes/5")
-        return parseCandles(j.optJSONObject("data")?.optJSONArray("candles"))
+        val raw = parseCandles(j.optJSONObject("data")?.optJSONArray("candles"))
+        if (raw.isNotEmpty() || !fallbackIfEmpty) return raw
+        val today = LocalDate.now(MarketDb.IST)
+        val frm = today.minusDays(7)
+        val jh = getJson("/v3/historical-candle/$enc/minutes/5/$today/$frm")
+        val hist = parseCandles(jh.optJSONObject("data")?.optJSONArray("candles"))
+        if (hist.isEmpty()) return hist
+        val latestDate = Instant.ofEpochSecond(hist.last().ts).atZone(MarketDb.IST).toLocalDate()
+        return hist.filter { Instant.ofEpochSecond(it.ts).atZone(MarketDb.IST).toLocalDate() == latestDate }
     }
 
     fun daily(key: String, days: Int = 12): List<Bar> {

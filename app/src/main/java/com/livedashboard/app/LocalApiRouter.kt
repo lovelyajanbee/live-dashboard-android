@@ -20,10 +20,13 @@ import kotlin.math.round
 
 class LocalApiRouter(private val ctx: Context) {
     private val db = MarketDb(ctx)
-    private val bgPool = Executors.newFixedThreadPool(6)
+    private val syncRunner = Executors.newSingleThreadExecutor()
+    private val syncWorkerPool = Executors.newFixedThreadPool(6)
+    private val bgPool = Executors.newCachedThreadPool()
     private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
     private val syncRunning = AtomicBoolean(false)
     private val histSyncRunning = AtomicBoolean(false)
+    @Volatile private var instNeedsRefresh = false
 
     private val stateLock = Any()
     @Volatile private var mode = "mock"
@@ -52,6 +55,8 @@ class LocalApiRouter(private val ctx: Context) {
 
     fun shutdown() {
         scheduler.shutdownNow()
+        syncRunner.shutdownNow()
+        syncWorkerPool.shutdownNow()
         bgPool.shutdownNow()
     }
 
@@ -73,22 +78,21 @@ class LocalApiRouter(private val ctx: Context) {
         val fno = loadWatchlistCsv()
 
         var mapped: Map<String, String> = fno.associateWith { it }
+        var needsRefresh = false
         var initErr: String? = null
         var client: UpstoxClient? = null
         if (targetMode == "upstox") {
             client = UpstoxClient(token, 10.0)
-            try {
-                mapped = client.loadInstruments(db, fno).first
-            } catch (e: Exception) {
-                mapped = emptyMap()
-                initErr = "Instrument load error: ${e.message}"
-            }
+            val (cachedMap, _, stale) = client.loadCachedInstruments(db, fno)
+            mapped = cachedMap
+            needsRefresh = stale
         }
+        instNeedsRefresh = needsRefresh
 
         val loaded = fno.filter { it in mapped }
         val cachedPd = if (targetMode == "upstox") loadPrevCache().toMutableMap() else hashMapOf()
         val restoredCandles = hashMapOf<String, List<Bar>>()
-        if (targetMode == "upstox") {
+        if (targetMode == "upstox" && loaded.isNotEmpty()) {
             try {
                 val latestDay = db.listDates().firstOrNull()
                 if (latestDay != null) {
@@ -125,6 +129,46 @@ class LocalApiRouter(private val ctx: Context) {
         }
     }
 
+    private fun refreshInstrumentsIfNeeded() {
+        val prov = upstoxProvider ?: return
+        if (mode != "upstox") return
+        if (!instNeedsRefresh && symbols.isNotEmpty()) return
+        try {
+            val fno = loadWatchlistCsv()
+            val (mapped, _) = prov.loadInstruments(db, fno)
+            val loaded = fno.filter { it in mapped }
+            if (loaded.isNotEmpty()) {
+                instNeedsRefresh = false
+                val shouldRestore = symbols.isEmpty() && candles.isEmpty()
+                synchronized(stateLock) {
+                    keys = mapped
+                    symbols = loaded
+                    pdTotal = loaded.size
+                    pdLoaded = loaded.count { prevHl.containsKey(it) }
+                    lastError = null
+                }
+                if (shouldRestore) {
+                    try {
+                        val latestDay = db.listDates().firstOrNull()
+                        if (latestDay != null) {
+                            val (savedBars, savedPrev) = db.loadDayBars(latestDay)
+                            for (s in loaded) {
+                                val b = savedBars[s]
+                                if (!b.isNullOrEmpty() && candles[s].isNullOrEmpty()) candles[s] = b
+                                val ph = savedPrev[s]
+                                if (ph != null && !prevHl.containsKey(s)) prevHl[s] = ph
+                            }
+                            pdLoaded = loaded.count { prevHl.containsKey(it) }
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            if (symbols.isEmpty()) lastError = "Instrument load error: ${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
     private fun loadPrevCache(): Map<String, PrevHl> {
         val raw = db.getKv("prev_hl_cache") ?: return emptyMap()
         return try {
@@ -157,7 +201,10 @@ class LocalApiRouter(private val ctx: Context) {
     private var lastSyncedBucket: Int = -1
 
     private fun startScheduler() {
-        bgPool.submit { if (mode != "upstox" || isFetchEnabled()) fullSync() }
+        syncRunner.submit {
+            if (mode == "upstox") refreshInstrumentsIfNeeded()
+            if (mode != "upstox" || isFetchEnabled()) fullSync()
+        }
         scheduler.scheduleAtFixedRate({
             try {
                 val now = ZonedDateTime.now(MarketDb.IST)
@@ -167,7 +214,7 @@ class LocalApiRouter(private val ctx: Context) {
                 nextSyncAt = nxt.toString()
                 if (marketOpen(now) && tokenError == null && (mode != "upstox" || isFetchEnabled()) && curBucket != lastSyncedBucket && now.second >= 5) {
                     lastSyncedBucket = curBucket
-                    fullSync()
+                    syncRunner.submit { fullSync() }
                 }
             } catch (_: Exception) {
             }
@@ -184,7 +231,7 @@ class LocalApiRouter(private val ctx: Context) {
         val prov = upstoxProvider
         try {
             val bars = if (mode == "upstox" && prov != null) {
-                val raw = prov.intraday5m(curKey)
+                val raw = prov.intraday5m(curKey, fallbackIfEmpty = !marketOpen())
                 if (raw.isNotEmpty()) {
                     val d = Instant.ofEpochSecond(raw.last().ts).atZone(MarketDb.IST).toLocalDate()
                     raw.filter { Instant.ofEpochSecond(it.ts).atZone(MarketDb.IST).toLocalDate() == d }
@@ -249,10 +296,11 @@ class LocalApiRouter(private val ctx: Context) {
         if (!syncRunning.compareAndSet(false, true)) return
         try {
             tokenError = null
+            if (mode == "upstox") refreshInstrumentsIfNeeded()
             val syms = symbols
             val kmap = keys
             val tasks = syms.map { s -> Callable { syncOneSymbol(s, kmap[s] ?: s, true) } }
-            bgPool.invokeAll(tasks)
+            syncWorkerPool.invokeAll(tasks)
             lastCandleSync = MarketDb.nowIsoIst()
             pdTotal = syms.size
             pdLoaded = syms.count { prevHl.containsKey(it) }
@@ -496,7 +544,7 @@ class LocalApiRouter(private val ctx: Context) {
                     val saved = updatePrefs(body)
                     val nowEnabled = saved.optBoolean("fetch_enabled", true)
                     if (!wasEnabled && nowEnabled && mode == "upstox") {
-                        bgPool.submit { fullSync() }
+                        syncRunner.submit { fullSync() }
                     }
                     200 to JSONObject().apply {
                         put("ok", true); put("prefs", saved); put("state", buildStateJson())
@@ -507,7 +555,7 @@ class LocalApiRouter(private val ctx: Context) {
                     val enabled = body.optBoolean("enabled", true)
                     val saved = updatePrefs(JSONObject().apply { put("fetch_enabled", enabled) })
                     if (enabled && mode == "upstox") {
-                        bgPool.submit { fullSync() }
+                        syncRunner.submit { fullSync() }
                     }
                     200 to JSONObject().apply {
                         put("ok", true)
@@ -524,7 +572,7 @@ class LocalApiRouter(private val ctx: Context) {
                     db.setKv("upstox_token", tok)
                     db.setKv("mode", "upstox")
                     initProvider()
-                    bgPool.submit { fullSync() }
+                    syncRunner.submit { fullSync() }
                     200 to JSONObject().apply {
                         put("ok", true); put("message", msg); put("state", buildStateJson())
                     }.toString()
@@ -538,7 +586,7 @@ class LocalApiRouter(private val ctx: Context) {
                     }
                     db.setKv("mode", m)
                     initProvider()
-                    bgPool.submit { fullSync() }
+                    syncRunner.submit { fullSync() }
                     200 to JSONObject().apply { put("ok", true); put("state", buildStateJson()) }.toString()
                 }
 
@@ -546,7 +594,7 @@ class LocalApiRouter(private val ctx: Context) {
                     db.setKv("upstox_token", "")
                     db.setKv("mode", "mock")
                     initProvider()
-                    bgPool.submit { fullSync() }
+                    syncRunner.submit { fullSync() }
                     200 to JSONObject().apply { put("ok", true); put("state", buildStateJson()) }.toString()
                 }
 
@@ -664,7 +712,7 @@ class LocalApiRouter(private val ctx: Context) {
                             put("ok", true); put("paused", true); put("skipped", "fetch_paused"); put("state", buildStateJson())
                         }.toString()
                     } else {
-                        bgPool.submit { fullSync() }
+                        syncRunner.submit { fullSync() }
                         200 to JSONObject().apply { put("ok", true); put("state", buildStateJson()) }.toString()
                     }
                 }
@@ -898,14 +946,14 @@ class LocalApiRouter(private val ctx: Context) {
                                 Callable {
                                     val ik = kmap[s] ?: return@Callable false
                                     try {
-                                        val b5 = prov.intraday5m(ik)
+                                        val b5 = prov.intraday5m(ik, fallbackIfEmpty = !marketOpen())
                                         val b1 = prov.daily(ik, days)
                                         db.storeBars(s, b5, b1)
                                         true
                                     } catch (_: Exception) { false }
                                 }
                             }
-                            bgPool.invokeAll(tasks)
+                            syncWorkerPool.invokeAll(tasks)
                         }
                         val allDays = db.listDates()
                         val (cs, ce) = cbWindowFromPrefs()
