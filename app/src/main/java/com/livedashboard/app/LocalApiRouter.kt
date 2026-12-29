@@ -708,11 +708,18 @@ class LocalApiRouter(private val ctx: Context) {
                     }
                     200 to JSONObject().apply {
                         put("symbol", sym)
+                        put("instrument_key", curKey)
                         put("candles", JSONArray(outBars.map { it.toJsonArray() }))
                         put("meta", meta ?: JSONObject.NULL)
                         put("session_start_ts", sessionStartTs ?: JSONObject.NULL)
                         put("include_prev", includePrev)
                     }.toString()
+                }
+
+                path == "/api/keys" -> {
+                    val km = JSONObject()
+                    for ((k, v) in keys) km.put(k, v)
+                    200 to JSONObject().apply { put("ok", true); put("keys", km) }.toString()
                 }
 
                 path == "/api/refresh" -> {

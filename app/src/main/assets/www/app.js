@@ -242,61 +242,28 @@ function drawOverlayLoop() {
         ctx.fillText("TODAY", xSess + 4, 12);
         ctx.restore();
       }
-      if (lay.f15 && currentMeta.first_high != null && currentMeta.first_low != null) {
-        const y1 = candleSeries.priceToCoordinate(currentMeta.first_high);
-        const y2 = candleSeries.priceToCoordinate(currentMeta.first_low);
-        if (y1 != null && y2 != null) {
-          ctx.fillStyle = "rgba(59, 130, 246, 0.08)";
-          ctx.fillRect(xSess, Math.min(y1, y2), Math.max(0, pw - xSess), Math.abs(y2 - y1));
-          ctx.setLineDash([4, 4]);
-          ctx.strokeStyle = "rgba(59, 130, 246, 0.65)";
-          ctx.lineWidth = 1;
-          [y1, y2].forEach(y => { ctx.beginPath(); ctx.moveTo(xSess, y); ctx.lineTo(pw, y); ctx.stroke(); });
-          ctx.setLineDash([]);
-          ctx.fillStyle = "#2563eb";
-          ctx.font = "600 10px JetBrains Mono, monospace";
-          const prevAlign = ctx.textAlign;
-          ctx.textAlign = "right";
-          ctx.fillText(`15m H ${f2(currentMeta.first_high)}`, Math.max(xSess + 80, pw - 6), Math.max(14, y1 - 4));
-          ctx.fillText(`15m L ${f2(currentMeta.first_low)}`, Math.max(xSess + 80, pw - 6), Math.min(H - 32, y2 + 11));
-          ctx.textAlign = prevAlign;
-        }
-      }
-
-      if (lay.cb && currentMeta.cb_high != null && currentMeta.cb_low != null && currentMeta.cb_start_ts) {
-        const x1 = ts.timeToCoordinate(currentMeta.cb_start_ts) ?? 0;
-        const x2 = ts.timeToCoordinate(currentMeta.cb_end_ts) ?? (x1 + 30);
-        const yHi = candleSeries.priceToCoordinate(currentMeta.cb_high);
-        const yLo = candleSeries.priceToCoordinate(currentMeta.cb_low);
-        if (yHi != null && yLo != null) {
-          const boxW = Math.max(8, x2 - x1);
-          ctx.fillStyle = "rgba(245, 185, 74, 0.12)";
-          ctx.fillRect(x1, Math.min(yHi, yLo), boxW, Math.abs(yLo - yHi));
-          ctx.strokeStyle = "rgba(245, 185, 74, 0.8)";
-          ctx.lineWidth = 1.2;
-          ctx.strokeRect(x1 + 0.5, Math.min(yHi, yLo) + 0.5, boxW, Math.abs(yLo - yHi));
-
-          ctx.fillStyle = "#f5b94a";
-          ctx.font = "700 10px JetBrains Mono, monospace";
-          ctx.fillText(`CB ${prefs.cb_start || "09:15"}-${prefs.cb_end || "10:00"}`, Math.max(4, x1 + 4), Math.min(yHi, yLo) - 5);
-
-          if (currentMeta.cb && currentMeta.cb_level != null) {
-            const yBrk = candleSeries.priceToCoordinate(currentMeta.cb_level);
-            const xBrk = ts.timeToCoordinate(currentMeta.cb_ts) ?? x2;
-            if (yBrk != null) {
-              const col = currentMeta.cb === "up" ? "#22d184" : "#ff4d6d";
-              ctx.strokeStyle = col;
-              ctx.lineWidth = 2;
-              ctx.setLineDash([6, 3]);
-              ctx.beginPath();
-              ctx.moveTo(x1, yBrk);
-              ctx.lineTo(pw, yBrk);
-              ctx.stroke();
-              ctx.setLineDash([]);
-              ctx.fillStyle = col;
-              ctx.fillText(`CB ${currentMeta.cb === "up" ? "▲" : "▼"} ${f2(currentMeta.cb_level)} @ ${currentMeta.cb_time}`, Math.max(8, xBrk + 6), currentMeta.cb === "up" ? yBrk - 6 : yBrk + 12);
-            }
+      if (lay.cb && currentMeta.cb && currentMeta.cb_level != null && currentMeta.cb_ts) {
+        const yBrk = candleSeries.priceToCoordinate(currentMeta.cb_level);
+        const xBrk = ts.timeToCoordinate(currentMeta.cb_ts);
+        if (yBrk != null && xBrk != null) {
+          const idx = currentBars.findIndex(b => b.time === currentMeta.cb_ts);
+          let step = 8;
+          if (idx >= 0 && idx + 1 < currentBars.length) {
+            const xn = ts.timeToCoordinate(currentBars[idx + 1].time);
+            if (xn != null) step = Math.abs(xn - xBrk);
+          } else if (idx > 0) {
+            const xp = ts.timeToCoordinate(currentBars[idx - 1].time);
+            if (xp != null) step = Math.abs(xBrk - xp);
           }
+          const halfW = Math.max(4, Math.min(24, step)) * 1.5;
+          const col = currentMeta.cb === "up" ? "#22d184" : "#ff4d6d";
+          ctx.strokeStyle = col;
+          ctx.lineWidth = 2;
+          ctx.setLineDash([]);
+          ctx.beginPath();
+          ctx.moveTo(xBrk - halfW, yBrk);
+          ctx.lineTo(xBrk + halfW, yBrk);
+          ctx.stroke();
         }
       }
       ctx.restore();
@@ -324,6 +291,10 @@ function renderChartData(fit = false) {
     if (currentMeta.prev_high != null) pdLines.push(candleSeries.createPriceLine({ price: currentMeta.prev_high, color: "#a855f7", lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: "PDH" }));
     if (currentMeta.prev_low != null) pdLines.push(candleSeries.createPriceLine({ price: currentMeta.prev_low, color: "#fb923c", lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: "PDL" }));
   }
+  if (lay.f15 && currentMeta) {
+    if (currentMeta.first_high != null) pdLines.push(candleSeries.createPriceLine({ price: currentMeta.first_high, color: "#3b82f6", lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: "15m H" }));
+    if (currentMeta.first_low != null) pdLines.push(candleSeries.createPriceLine({ price: currentMeta.first_low, color: "#0ea5e9", lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: "15m L" }));
+  }
 
   const markers = [];
   if (lay.cb && currentMeta?.cb_ts) {
@@ -333,7 +304,7 @@ function renderChartData(fit = false) {
       position: up ? "belowBar" : "aboveBar",
       color: up ? "#22d184" : "#ff4d6d",
       shape: up ? "arrowUp" : "arrowDown",
-      text: `CB ${up ? "▲" : "▼"} ${currentMeta.cb_time}`,
+      text: `CB ${currentMeta.cb_time}`,
     });
   }
   candleSeries.setMarkers(markers);
@@ -412,6 +383,293 @@ window.addEventListener("resize", () => {
   }
 });
 
+// ---------- Direct Browser -> Upstox Market Data Feed V3 WebSocket (LTPC, active chart only) ----------
+let directWs = null;
+let wsTargetSym = null;
+let wsTargetKey = null;
+let wsSubbedKey = null;
+let wsReconnectTimer = null;
+let wsBackoffMs = 2000;
+let wsTokenSaved = "";
+try { wsTokenSaved = (localStorage.getItem("ld-ws-token") || "").trim(); } catch {}
+let wsEnabled = false;
+try { wsEnabled = localStorage.getItem("ld-ws-enabled") === "1" && !!wsTokenSaved; } catch {}
+
+function syncWsSwitchUI(enabled = wsEnabled) {
+  const on = !!enabled;
+  const btn = $("wsSwitchBtn");
+  if (btn) {
+    btn.classList.toggle("on", on);
+    btn.classList.toggle("off", !on);
+    btn.setAttribute("aria-pressed", String(on));
+  }
+  if ($("wsSwitchTxt")) $("wsSwitchTxt").textContent = on ? "WS ON" : "WS OFF";
+  if ($("wsEnabledChk")) $("wsEnabledChk").checked = on;
+}
+
+function setWsBadge(st) {
+  const b = $("wsBadge");
+  if (!b) return;
+  if (replayActive || !st) {
+    b.hidden = true;
+    return;
+  }
+  b.hidden = false;
+  const s = st.status || "idle";
+  b.className = "ws-badge " + (s === "connected" ? "live" : s === "paused" ? "paused" : s === "error" ? "err" : "");
+  b.textContent = s === "connected" ? "WS LTPC" : s === "connecting" ? "WS…" : s === "paused" ? "WS OFF" : s === "error" ? "WS Err" : "WS";
+  b.title = st.error ? `WS Error: ${st.error}` : `Direct Browser Upstox V3 LTPC (${st.symbol || "active chart"})`;
+}
+
+// Zero-dependency Protobuf wire decoder for MarketDataFeedV3 FeedResponse -> LTPC
+function _pbVarint(u8, pos) {
+  let val = 0n, shift = 0n;
+  while (pos < u8.length) {
+    const b = u8[pos++];
+    val |= BigInt(b & 0x7f) << shift;
+    if ((b & 0x80) === 0) return [val, pos];
+    shift += 7n;
+  }
+  throw new Error("Truncated varint");
+}
+function _pbFields(u8, start = 0, end = u8.length) {
+  const out = [];
+  let pos = start;
+  while (pos < end) {
+    const [tag, p1] = _pbVarint(u8, pos);
+    pos = p1;
+    const fno = Number(tag >> 3n), wt = Number(tag & 7n);
+    if (wt === 0) {
+      const [v, p2] = _pbVarint(u8, pos);
+      pos = p2;
+      out.push([fno, wt, v]);
+    } else if (wt === 1) {
+      if (pos + 8 > end) break;
+      out.push([fno, wt, pos]);
+      pos += 8;
+    } else if (wt === 2) {
+      const [ln, p2] = _pbVarint(u8, pos);
+      const len = Number(ln);
+      pos = p2;
+      if (pos + len > end) break;
+      out.push([fno, wt, [pos, pos + len]]);
+      pos += len;
+    } else if (wt === 5) {
+      if (pos + 4 > end) break;
+      out.push([fno, wt, pos]);
+      pos += 4;
+    } else break;
+  }
+  return out;
+}
+function _pbDecodeLtpc(u8, dv, start, end) {
+  const res = {};
+  for (const [fno, wt, val] of _pbFields(u8, start, end)) {
+    if (fno === 1 && wt === 1) res.ltp = dv.getFloat64(val, true);
+    else if (fno === 2 && wt === 0) res.ltt = Number(val);
+    else if (fno === 3 && wt === 0) res.ltq = Number(val);
+    else if (fno === 4 && wt === 1) res.cp = dv.getFloat64(val, true);
+  }
+  return res;
+}
+function decodeUpstoxFeedResponse(buf) {
+  const u8 = new Uint8Array(buf);
+  const dv = new DataView(buf);
+  const td = new TextDecoder("utf-8");
+  let curTs = 0;
+  const feeds = {};
+  for (const [fno, wt, val] of _pbFields(u8)) {
+    if (fno === 3 && wt === 0) curTs = Number(val);
+    else if (fno === 2 && wt === 2) {
+      let key = "", ltpc = null;
+      for (const [mf, mw, mv] of _pbFields(u8, val[0], val[1])) {
+        if (mf === 1 && mw === 2) key = td.decode(u8.subarray(mv[0], mv[1]));
+        else if (mf === 2 && mw === 2) {
+          for (const [ff, fw, fv] of _pbFields(u8, mv[0], mv[1])) {
+            if (ff === 1 && fw === 2) { ltpc = _pbDecodeLtpc(u8, dv, fv[0], fv[1]); break; }
+            if (ff === 2 && fw === 2) {
+              for (const [sf, sw, sv] of _pbFields(u8, fv[0], fv[1])) {
+                if ((sf === 1 || sf === 2) && sw === 2) {
+                  for (const [lf, lw, lv] of _pbFields(u8, sv[0], sv[1])) {
+                    if (lf === 1 && lw === 2) { ltpc = _pbDecodeLtpc(u8, dv, lv[0], lv[1]); break; }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      if (key && ltpc && ltpc.ltp != null) feeds[key] = ltpc;
+    }
+  }
+  return { curTs, feeds };
+}
+
+function sendWsCtrl(ws, method, instKey) {
+  if (!ws || ws.readyState !== WebSocket.OPEN || !instKey) return;
+  const msg = JSON.stringify({
+    guid: Math.random().toString(36).slice(2, 14),
+    method,
+    data: { mode: "ltpc", instrumentKeys: [instKey] },
+  });
+  ws.send(new TextEncoder().encode(msg));
+}
+
+function closeChartStream(keepBadgePaused = false) {
+  if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
+  if (directWs) {
+    const ws = directWs;
+    directWs = null;
+    try { if (wsSubbedKey) sendWsCtrl(ws, "unsub", wsSubbedKey); } catch {}
+    wsSubbedKey = null;
+    try { ws.close(); } catch {}
+  }
+  wsSubbedKey = null;
+  setWsBadge(keepBadgePaused ? { status: "paused" } : null);
+}
+
+function applyChartLiveTick(tick) {
+  if (!tick || replayActive || tick.symbol !== selectedSym || !currentBars.length) return;
+  const px = Number(tick.ltp);
+  if (!isFinite(px) || px <= 0) return;
+
+  const last = currentBars[currentBars.length - 1];
+  const rawTs = Number(tick.ltt || 0);
+  const tickSec = rawTs > 1e11 ? Math.floor(rawTs / 1000) : (rawTs > 0 ? Math.floor(rawTs) : Math.floor(Date.now() / 1000));
+  const barTime = Math.floor(tickSec / 300) * 300;
+
+  let activeBar = last;
+  if (barTime > last.time && (barTime - last.time) <= 3600) {
+    activeBar = { time: barTime, open: px, high: px, low: px, close: px, volume: 0 };
+    currentBars.push(activeBar);
+  } else {
+    activeBar.close = px;
+    if (px > activeBar.high) activeBar.high = px;
+    if (px < activeBar.low) activeBar.low = px;
+  }
+  candleSeries.update({
+    time: activeBar.time,
+    open: activeBar.open,
+    high: activeBar.high,
+    low: activeBar.low,
+    close: activeBar.close,
+  });
+  updateLegend(activeBar);
+
+  if (currentMeta && currentMeta.symbol === selectedSym) {
+    currentMeta.ltp = px;
+    currentMeta.close = px;
+    const base = Number(currentMeta.prev_close || tick.cp || 0);
+    if (base > 0) currentMeta.chg_pct = ((px - base) / base) * 100;
+    renderChartHeader();
+  }
+  if (bySymbol[selectedSym]) {
+    bySymbol[selectedSym].ltp = px;
+    if (currentMeta && currentMeta.chg_pct != null) bySymbol[selectedSym].chg_pct = currentMeta.chg_pct;
+  }
+}
+
+async function authorizeUpstoxWs(token) {
+  const resp = await fetch("https://api.upstox.com/v3/feed/market-data-feed/authorize", {
+    method: "GET",
+    headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+  });
+  if (resp.status === 401 || resp.status === 403) {
+    const err = new Error(`WebSocket token rejected (HTTP ${resp.status})`);
+    err.fatal = true;
+    throw err;
+  }
+  if (!resp.ok) throw new Error(`Authorize failed (HTTP ${resp.status})`);
+  const j = await resp.json();
+  const uri = j?.data?.authorizedRedirectUri || j?.data?.authorized_redirect_uri;
+  if (!uri) throw new Error("Missing WebSocket redirect URI");
+  return uri;
+}
+
+async function ensureDirectWsConnected() {
+  if (!wsEnabled || !wsTokenSaved || !wsTargetKey || replayActive || document.hidden) return;
+  if (directWs && (directWs.readyState === WebSocket.OPEN || directWs.readyState === WebSocket.CONNECTING)) {
+    if (directWs.readyState === WebSocket.OPEN && wsSubbedKey !== wsTargetKey) {
+      if (wsSubbedKey) sendWsCtrl(directWs, "unsub", wsSubbedKey);
+      sendWsCtrl(directWs, "sub", wsTargetKey);
+      wsSubbedKey = wsTargetKey;
+      setWsBadge({ status: "connected", symbol: wsTargetSym });
+    }
+    return;
+  }
+  if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
+  setWsBadge({ status: "connecting", symbol: wsTargetSym });
+  try {
+    const uri = await authorizeUpstoxWs(wsTokenSaved);
+    if (!wsEnabled || replayActive || document.hidden) return;
+    const ws = new WebSocket(uri);
+    ws.binaryType = "arraybuffer";
+    directWs = ws;
+    ws.onopen = () => {
+      if (directWs !== ws) return;
+      wsBackoffMs = 2000;
+      if (wsTargetKey) {
+        sendWsCtrl(ws, "sub", wsTargetKey);
+        wsSubbedKey = wsTargetKey;
+      }
+      setWsBadge({ status: "connected", symbol: wsTargetSym });
+    };
+    ws.onmessage = ev => {
+      if (directWs !== ws || !(ev.data instanceof ArrayBuffer)) return;
+      try {
+        const { curTs, feeds } = decodeUpstoxFeedResponse(ev.data);
+        const vals = wsTargetKey ? feeds[wsTargetKey] : null;
+        if (vals && vals.ltp != null) {
+          applyChartLiveTick({
+            symbol: wsTargetSym,
+            ltp: Math.round(vals.ltp * 100) / 100,
+            ltt: vals.ltt || curTs || Date.now(),
+            cp: vals.cp ? Math.round(vals.cp * 100) / 100 : null,
+          });
+        }
+      } catch {}
+    };
+    ws.onerror = () => {
+      if (directWs === ws) setWsBadge({ status: "error", error: "WebSocket connection error", symbol: wsTargetSym });
+    };
+    ws.onclose = () => {
+      if (directWs === ws) {
+        directWs = null;
+        wsSubbedKey = null;
+        if (wsEnabled && wsTokenSaved && !replayActive && !document.hidden) {
+          setWsBadge({ status: "connecting", symbol: wsTargetSym });
+          const delay = wsBackoffMs;
+          wsBackoffMs = Math.min(30000, wsBackoffMs * 2);
+          wsReconnectTimer = setTimeout(() => ensureDirectWsConnected(), delay);
+        } else {
+          setWsBadge({ status: wsEnabled ? "idle" : "paused", symbol: wsTargetSym });
+        }
+      }
+    };
+  } catch (err) {
+    setWsBadge({ status: "error", error: err?.message || "WS auth failed", symbol: wsTargetSym });
+    if (!err?.fatal && wsEnabled && !replayActive && !document.hidden) {
+      const delay = wsBackoffMs;
+      wsBackoffMs = Math.min(30000, wsBackoffMs * 2);
+      wsReconnectTimer = setTimeout(() => ensureDirectWsConnected(), delay);
+    }
+  }
+}
+
+function connectChartStream(sym, instKey) {
+  wsTargetSym = sym;
+  if (instKey) wsTargetKey = instKey;
+  if (!sym || !wsTargetKey || replayActive || document.hidden) {
+    closeChartStream(false);
+    return;
+  }
+  if (!wsEnabled || !wsTokenSaved) {
+    closeChartStream(true);
+    return;
+  }
+  ensureDirectWsConnected();
+}
+
 async function selectSymbol(sym, fit = true, openChartOnMobile = false) {
   selectedSym = sym;
   jset("ld-sel", sym);
@@ -429,6 +687,8 @@ async function selectSymbol(sym, fit = true, openChartOnMobile = false) {
     if (currentMeta && currentMeta.ltp == null && currentMeta.close != null) currentMeta.ltp = currentMeta.close;
     currentSessionStartTs = res.session_start_ts || null;
     renderChartData(fit);
+    if (!replayActive) connectChartStream(sym, res.instrument_key || sym);
+    else closeChartStream(false);
     if (!replayActive && typeof loadOptionContracts === "function" && (!isMobileViewport() || mobileView === "options")) {
       loadOptionContracts(sym, false);
     }
@@ -927,6 +1187,7 @@ function syncFetchSwitchUI(enabled) {
 
 function renderStatus(st) {
   if (!st) return;
+  syncWsSwitchUI(wsEnabled);
   const isUpstox = st.mode === "upstox";
   const fetchOn = st.fetch_enabled !== false;
   syncFetchSwitchUI(fetchOn);
@@ -1061,6 +1322,7 @@ async function refreshReplayDates(forceRefresh = false) {
 
 async function enterLiveReplay() {
   replayActive = true;
+  closeChartStream();
   $("liveReplayBtn").classList.add("primary");
   $("liveReplayBar").hidden = false;
   document.body.classList.add("live-replay-on");
@@ -1368,18 +1630,97 @@ if ($("fetchEnabledChk")) {
   $("fetchEnabledChk").onchange = () => setBackendFetchEnabled($("fetchEnabledChk").checked);
 }
 
-// ---------- Setup Modal (Upstox + Alerts) ----------
-$("setupBtn").onclick = () => { $("setupMsg").textContent = ""; $("sbSetupMsg").textContent = ""; $("alertSaveMsg").textContent = ""; $("setupModal").classList.add("open"); };
+// ---------- Setup Modal (Backend API + WebSocket API + Sandbox + Alerts) ----------
+function setSetupTab(tabId, paneId) {
+  ["stTabUpstox", "stTabWs", "stTabSandbox", "stTabAlerts"].forEach(id => $(id).classList.toggle("active", id === tabId));
+  ["stPaneUpstox", "stPaneWs", "stPaneSandbox", "stPaneAlerts"].forEach(id => { $(id).hidden = id !== paneId; });
+}
+$("setupBtn").onclick = () => {
+  $("setupMsg").textContent = "";
+  if ($("wsSetupMsg")) $("wsSetupMsg").textContent = wsTokenSaved ? "WebSocket token saved in this browser." : "";
+  $("sbSetupMsg").textContent = "";
+  $("alertSaveMsg").textContent = "";
+  $("setupModal").classList.add("open");
+};
 $("closeSetup").onclick = () => $("setupModal").classList.remove("open");
 $("setupModal").onclick = e => { if (e.target.id === "setupModal") $("setupModal").classList.remove("open"); };
 
-function setSetupTab(tabId, paneId) {
-  ["stTabUpstox", "stTabSandbox", "stTabAlerts"].forEach(id => $(id).classList.toggle("active", id === tabId));
-  ["stPaneUpstox", "stPaneSandbox", "stPaneAlerts"].forEach(id => { $(id).hidden = id !== paneId; });
-}
 $("stTabUpstox").onclick = () => setSetupTab("stTabUpstox", "stPaneUpstox");
+$("stTabWs").onclick = () => setSetupTab("stTabWs", "stPaneWs");
 $("stTabSandbox").onclick = () => setSetupTab("stTabSandbox", "stPaneSandbox");
 $("stTabAlerts").onclick = () => setSetupTab("stTabAlerts", "stPaneAlerts");
+
+function setWsEnabled(enabled) {
+  if (enabled && !wsTokenSaved) {
+    wsEnabled = false;
+    try { localStorage.setItem("ld-ws-enabled", "0"); } catch {}
+    syncWsSwitchUI(false);
+    setSetupTab("stTabWs", "stPaneWs");
+    $("wsSetupMsg").className = "setup-msg err";
+    $("wsSetupMsg").textContent = "Save a WebSocket Upstox token first.";
+    $("setupModal").classList.add("open");
+    return;
+  }
+  wsEnabled = !!enabled;
+  try { localStorage.setItem("ld-ws-enabled", wsEnabled ? "1" : "0"); } catch {}
+  syncWsSwitchUI(wsEnabled);
+  if (wsEnabled) {
+    pushInfoToast("Direct WebSocket turned ON.");
+    if (!replayActive && selectedSym) connectChartStream(selectedSym, wsTargetKey);
+  } else {
+    pushInfoToast("Direct WebSocket turned OFF.");
+    closeChartStream(true);
+  }
+}
+if ($("wsSwitchBtn")) $("wsSwitchBtn").onclick = () => setWsEnabled(!wsEnabled);
+if ($("wsEnabledChk")) $("wsEnabledChk").onchange = () => setWsEnabled($("wsEnabledChk").checked);
+
+if ($("wsTokenForm")) {
+  $("wsTokenForm").onsubmit = async e => {
+    e.preventDefault();
+    const tok = ($("wsToken").value || "").trim();
+    const btn = $("saveWsTokenBtn");
+    const msg = $("wsSetupMsg");
+    if (!tok) { msg.className = "setup-msg err"; msg.textContent = "Paste a WebSocket token first."; return; }
+    btn.disabled = true;
+    msg.className = "setup-msg";
+    msg.textContent = "Testing WebSocket token directly against Upstox…";
+    try {
+      await authorizeUpstoxWs(tok);
+      wsTokenSaved = tok;
+      wsEnabled = true;
+      try {
+        localStorage.setItem("ld-ws-token", tok);
+        localStorage.setItem("ld-ws-enabled", "1");
+      } catch {}
+      $("wsToken").value = "";
+      syncWsSwitchUI(true);
+      msg.className = "setup-msg ok";
+      msg.textContent = "WebSocket token verified & saved in browser. Live chart WS ON.";
+      closeChartStream(false);
+      if (!replayActive && selectedSym) connectChartStream(selectedSym, wsTargetKey);
+    } catch (err) {
+      msg.className = "setup-msg err";
+      msg.textContent = err?.message || "WebSocket token validation failed.";
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
+if ($("forgetWsTokenBtn")) {
+  $("forgetWsTokenBtn").onclick = () => {
+    wsTokenSaved = "";
+    wsEnabled = false;
+    try {
+      localStorage.removeItem("ld-ws-token");
+      localStorage.setItem("ld-ws-enabled", "0");
+    } catch {}
+    syncWsSwitchUI(false);
+    closeChartStream(true);
+    $("wsSetupMsg").className = "setup-msg ok";
+    $("wsSetupMsg").textContent = "Browser WebSocket token cleared.";
+  };
+}
 
 function populateCbSelects() {
   const times = [];
@@ -1930,6 +2271,7 @@ $("forgetSandboxTokenBtn").onclick = async () => {
 
 // ---------- Boot ----------
 applyPrefsToUI();
+syncWsSwitchUI(wsEnabled);
 applySbConfigToUI();
 setMobileView(isMobileViewport() ? "watchlist" : "watchlist");
 pollWatchlist();
@@ -1947,3 +2289,7 @@ setInterval(() => {
     pollWatchlist();
   }
 }, 5000);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) closeChartStream(false);
+  else if (!replayActive && selectedSym) connectChartStream(selectedSym, wsTargetKey);
+});
