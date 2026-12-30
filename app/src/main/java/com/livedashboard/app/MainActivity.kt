@@ -51,10 +51,6 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        router = LocalApiRouter(applicationContext) { jsCall ->
-            webView.post { webView.evaluateJavascript(jsCall, null) }
-        }
-
         WebView.setWebContentsDebuggingEnabled(true)
         val container = FrameLayout(this)
         webView = WebView(this)
@@ -66,6 +62,14 @@ class MainActivity : AppCompatActivity() {
             )
         )
         setContentView(container)
+
+        router = LocalApiRouter(applicationContext) { jsCall ->
+            if (::webView.isInitialized && !isDestroyed) {
+                webView.post {
+                    if (!isDestroyed) webView.evaluateJavascript(jsCall, null)
+                }
+            }
+        }
 
         ViewCompat.setOnApplyWindowInsetsListener(container) { v, windowInsets ->
             val insets = windowInsets.getInsets(
@@ -130,16 +134,16 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
-        router.setWsLifecyclePaused(false)
+        if (::router.isInitialized) router.setWsLifecyclePaused(false)
     }
 
     override fun onStop() {
-        router.setWsLifecyclePaused(true)
+        if (::router.isInitialized) router.setWsLifecyclePaused(true)
         super.onStop()
     }
 
     override fun onDestroy() {
-        router.shutdown()
+        if (::router.isInitialized) router.shutdown()
         super.onDestroy()
     }
 }
