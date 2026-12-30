@@ -291,28 +291,50 @@ class UpstoxClient(private val token: String, ratePerSec: Double = 8.0) {
         return emptyList()
     }
 
-    fun ltp(keys: List<String>): Map<String, Double> {
-        val out = hashMapOf<String, Double>()
+    fun ltp(keys: List<String>): Map<String, Double> = ltpWithPrevClose(keys).first
+
+    fun ltpWithPrevClose(keys: List<String>): Pair<Map<String, Double>, Map<String, Double>> {
+        val ltpOut = hashMapOf<String, Double>()
+        val prevOut = hashMapOf<String, Double>()
         for (chunk in keys.chunked(400)) {
             val param = URLEncoder.encode(chunk.joinToString(","), "UTF-8")
             val j = try {
-                getJson("/v3/market-quote/ohlc?instrument_key=$param&interval=1d")
+                getJson("/v2/market-quote/quotes?instrument_key=$param")
             } catch (e: TokenRejectedError) {
                 throw e
             } catch (_: Exception) {
-                getJson("/v2/market-quote/ltp?instrument_key=$param")
+                try {
+                    getJson("/v3/market-quote/ohlc?instrument_key=$param&interval=1d")
+                } catch (e2: TokenRejectedError) {
+                    throw e2
+                } catch (_: Exception) {
+                    getJson("/v2/market-quote/ltp?instrument_key=$param")
+                }
             }
             val data = j.optJSONObject("data") ?: continue
             for (k in data.keys()) {
                 val v = data.optJSONObject(k) ?: continue
                 val ik = v.optString("instrument_token")
-                val sym = keyToSymbol[ik]
-                if (sym != null && v.has("last_price") && !v.isNull("last_price")) {
-                    out[sym] = v.getDouble("last_price")
+                val sym = keyToSymbol[ik] ?: continue
+                if (v.has("last_price") && !v.isNull("last_price")) {
+                    val lastPx = v.getDouble("last_price")
+                    ltpOut[sym] = lastPx
+                    if (v.has("net_change") && !v.isNull("net_change")) {
+                        val netChg = v.optDouble("net_change", Double.NaN)
+                        if (!netChg.isNaN() && lastPx - netChg > 0.0) {
+                            prevOut[sym] = round((lastPx - netChg) * 100.0) / 100.0
+                        }
+                    } else {
+                        val prevOhlc = v.optJSONObject("prev_ohlc")
+                        val prevC = prevOhlc?.optDouble("close", Double.NaN) ?: Double.NaN
+                        if (!prevC.isNaN() && prevC > 0.0) {
+                            prevOut[sym] = round(prevC * 100.0) / 100.0
+                        }
+                    }
                 }
             }
         }
-        return out
+        return ltpOut to prevOut
     }
 
     fun quotesLtp(instKeys: List<String>): Map<String, Double> {

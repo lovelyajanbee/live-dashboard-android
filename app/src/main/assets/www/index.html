@@ -439,6 +439,14 @@
           <input type="checkbox" id="fetchEnabledChk" checked>
         </label>
 
+        <div class="setting-row" style="margin:0 0 12px;border:1px solid var(--line);border-radius:10px;padding:9px 11px;">
+          <div>
+            <strong>Sync 1 Day Previous Data</strong>
+            <small>Fetch prior trading day High / Low / Close (PD) for all F&amp;O stocks</small>
+          </div>
+          <button class="btn" id="syncPdBtn" type="button">⟳ Sync 1D PD</button>
+        </div>
+
         <ol class="steps">
           <li>Open <a href="https://account.upstox.com/developer/apps" target="_blank" rel="noopener">account.upstox.com/developer/apps</a> and log in.</li>
           <li>Choose the <strong>Analytics</strong> tab and click <strong>Generate Token</strong> — or paste your daily OAuth Access Token.</li>

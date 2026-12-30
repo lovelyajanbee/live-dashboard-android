@@ -51,7 +51,9 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        router = LocalApiRouter(applicationContext)
+        router = LocalApiRouter(applicationContext) { jsCall ->
+            webView.post { webView.evaluateJavascript(jsCall, null) }
+        }
 
         WebView.setWebContentsDebuggingEnabled(true)
         val container = FrameLayout(this)
@@ -124,6 +126,16 @@ class MainActivity : AppCompatActivity() {
         })
 
         webView.loadUrl("https://appassets.androidplatform.net/www/index.html")
+    }
+
+    override fun onStart() {
+        super.onStart()
+        router.setWsLifecyclePaused(false)
+    }
+
+    override fun onStop() {
+        router.setWsLifecyclePaused(true)
+        super.onStop()
     }
 
     override fun onDestroy() {

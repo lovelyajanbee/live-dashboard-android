@@ -383,7 +383,8 @@ window.addEventListener("resize", () => {
   }
 });
 
-// ---------- Direct Browser -> Upstox Market Data Feed V3 WebSocket (LTPC, active chart only) ----------
+// ---------- Direct Browser -> Upstox Market Data Feed V3 WebSocket (LTPC) ----------
+const isAndroidHost = Boolean(window.AndroidBridge && typeof window.AndroidBridge.callApi === "function");
 let directWs = null;
 let wsTargetSym = null;
 let wsTargetKey = null;
@@ -394,6 +395,7 @@ let wsTokenSaved = "";
 try { wsTokenSaved = (localStorage.getItem("ld-ws-token") || "").trim(); } catch {}
 let wsEnabled = false;
 try { wsEnabled = localStorage.getItem("ld-ws-enabled") === "1" && !!wsTokenSaved; } catch {}
+let androidWsSyncedOnce = false;
 
 function syncWsSwitchUI(enabled = wsEnabled) {
   const on = !!enabled;
@@ -659,6 +661,10 @@ async function ensureDirectWsConnected() {
 function connectChartStream(sym, instKey) {
   wsTargetSym = sym;
   if (instKey) wsTargetKey = instKey;
+  if (isAndroidHost) {
+    // Native Android OkHttp WebSocket already subscribes all 218 watchlist stocks + active chart in Kotlin
+    return;
+  }
   if (!sym || !wsTargetKey || replayActive || document.hidden) {
     closeChartStream(false);
     return;
@@ -669,6 +675,52 @@ function connectChartStream(sym, instKey) {
   }
   ensureDirectWsConnected();
 }
+
+function patchWatchlistRowFromWs(sym, px, chgPct, p930Pct) {
+  const tr = document.querySelector(`#wlBody tr[data-s="${CSS.escape(sym)}"]`);
+  if (!tr || !tr.children || tr.children.length < 5) return;
+  const cls = (chgPct || 0) >= 0 ? "up" : "down";
+  tr.children[1].textContent = f2(px);
+  if (chgPct != null) {
+    tr.children[2].className = `num ${cls}`;
+    tr.children[2].textContent = pctStr(chgPct);
+  }
+  if (p930Pct != null) {
+    const pCls = p930Pct >= 0 ? "up" : "down";
+    tr.children[3].className = `num ${pCls} desktop-col`;
+    tr.children[3].textContent = pctStr(p930Pct);
+  }
+}
+
+window.__onAndroidWsStatus = st => {
+  if (!st) return;
+  wsEnabled = !!st.enabled;
+  syncWsSwitchUI(wsEnabled);
+  setWsBadge({ status: st.status, error: st.error, symbol: st.count ? `${st.count} F&O` : "Watchlist" });
+};
+
+window.__onAndroidWsTicks = batch => {
+  if (!batch || typeof batch !== "object") return;
+  for (const [sym, t] of Object.entries(batch)) {
+    const px = Number(t?.ltp);
+    if (!isFinite(px) || px <= 0) continue;
+    const row = bySymbol[sym];
+    if (row) {
+      row.ltp = px;
+      row.close = px;
+      const base = Number(row.prev_close || t.cp || 0);
+      if (base > 0) row.chg_pct = Math.round(((px - base) / base) * 10000) / 100;
+      else if (row.open > 0) row.chg_pct = Math.round(((px - row.open) / row.open) * 10000) / 100;
+      if (row.c15 > 0) {
+        row.post15_pct = Math.round(((px - row.c15) / row.c15) * 10000) / 100;
+      }
+      patchWatchlistRowFromWs(sym, px, row.chg_pct, row.c15 > 0 ? row.post15_pct : null);
+    }
+    if (!replayActive && sym === selectedSym) {
+      applyChartLiveTick({ symbol: sym, ltp: px, ltt: t.ltt || Date.now(), cp: t.cp || null });
+    }
+  }
+};
 
 async function selectSymbol(sym, fit = true, openChartOnMobile = false) {
   selectedSym = sym;
@@ -1187,6 +1239,20 @@ function syncFetchSwitchUI(enabled) {
 
 function renderStatus(st) {
   if (!st) return;
+  if (isAndroidHost && st.ws_status !== undefined) {
+    if (st.has_ws_token) wsTokenSaved = wsTokenSaved || "android";
+    wsEnabled = !!st.ws_enabled;
+    setWsBadge({ status: st.ws_status, error: st.ws_error, symbol: `${st.symbols_count || 0} F&O` });
+    if (!androidWsSyncedOnce) {
+      androidWsSyncedOnce = true;
+      let stored = "";
+      try { stored = (localStorage.getItem("ld-ws-token") || "").trim(); } catch {}
+      if (stored && !st.has_ws_token) {
+        const wantOn = localStorage.getItem("ld-ws-enabled") === "1";
+        fetch("/api/settings/ws", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: stored, enabled: wantOn }) }).catch(() => {});
+      }
+    }
+  }
   syncWsSwitchUI(wsEnabled);
   const isUpstox = st.mode === "upstox";
   const fetchOn = st.fetch_enabled !== false;
@@ -1664,6 +1730,15 @@ function setWsEnabled(enabled) {
   wsEnabled = !!enabled;
   try { localStorage.setItem("ld-ws-enabled", wsEnabled ? "1" : "0"); } catch {}
   syncWsSwitchUI(wsEnabled);
+  if (isAndroidHost) {
+    fetch("/api/settings/ws", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: wsEnabled }),
+    }).then(r => r.json()).then(r => { if (r?.state) renderStatus(r.state); }).catch(() => {});
+    pushInfoToast(wsEnabled ? "Watchlist & Chart WebSocket turned ON." : "WebSocket turned OFF.");
+    return;
+  }
   if (wsEnabled) {
     pushInfoToast("Direct WebSocket turned ON.");
     if (!replayActive && selectedSym) connectChartStream(selectedSym, wsTargetKey);
@@ -1674,6 +1749,48 @@ function setWsEnabled(enabled) {
 }
 if ($("wsSwitchBtn")) $("wsSwitchBtn").onclick = () => setWsEnabled(!wsEnabled);
 if ($("wsEnabledChk")) $("wsEnabledChk").onchange = () => setWsEnabled($("wsEnabledChk").checked);
+
+if ($("syncPdBtn")) {
+  $("syncPdBtn").onclick = async () => {
+    const btn = $("syncPdBtn");
+    btn.disabled = true;
+    btn.textContent = "Syncing PD…";
+    try {
+      const resp = await fetch("/api/settings/sync_pd", { method: "POST" });
+      const r = await resp.json().catch(() => null);
+      if (!resp.ok || !r?.ok) {
+        pushInfoToast(r?.error || "PD sync failed.");
+        btn.disabled = false;
+        btn.textContent = "⟳ Sync 1D PD";
+        return;
+      }
+      pushInfoToast("Syncing 1-day previous data…");
+      let tries = 0;
+      const pollPd = async () => {
+        tries += 1;
+        try {
+          const st = await (await fetch("/api/status")).json();
+          renderStatus(st);
+          if ((st.pd_syncing || st.syncing) && tries < 40) {
+            btn.textContent = `PD ${st.pd_loaded || 0}/${st.pd_total || 0}…`;
+            setTimeout(pollPd, 1500);
+            return;
+          }
+        } catch {}
+        await pollWatchlist();
+        if (selectedSym && bySymbol[selectedSym]) await selectSymbol(selectedSym, false);
+        btn.disabled = false;
+        btn.textContent = "⟳ Sync 1D PD";
+        pushInfoToast("1-day previous data synced.");
+      };
+      setTimeout(pollPd, 1200);
+    } catch {
+      btn.disabled = false;
+      btn.textContent = "⟳ Sync 1D PD";
+      pushInfoToast("PD sync failed.");
+    }
+  };
+}
 
 if ($("wsTokenForm")) {
   $("wsTokenForm").onsubmit = async e => {
@@ -1693,12 +1810,22 @@ if ($("wsTokenForm")) {
         localStorage.setItem("ld-ws-token", tok);
         localStorage.setItem("ld-ws-enabled", "1");
       } catch {}
+      if (isAndroidHost) {
+        const res = await (await fetch("/api/settings/ws", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token: tok, enabled: true }),
+        })).json();
+        if (res?.state) renderStatus(res.state);
+      }
       $("wsToken").value = "";
       syncWsSwitchUI(true);
       msg.className = "setup-msg ok";
-      msg.textContent = "WebSocket token verified & saved in browser. Live chart WS ON.";
+      msg.textContent = isAndroidHost
+        ? "WebSocket token saved. All watchlist & chart ticks streaming ON."
+        : "WebSocket token verified & saved in browser. Live chart WS ON.";
       closeChartStream(false);
-      if (!replayActive && selectedSym) connectChartStream(selectedSym, wsTargetKey);
+      if (!isAndroidHost && !replayActive && selectedSym) connectChartStream(selectedSym, wsTargetKey);
     } catch (err) {
       msg.className = "setup-msg err";
       msg.textContent = err?.message || "WebSocket token validation failed.";
@@ -1715,10 +1842,17 @@ if ($("forgetWsTokenBtn")) {
       localStorage.removeItem("ld-ws-token");
       localStorage.setItem("ld-ws-enabled", "0");
     } catch {}
+    if (isAndroidHost) {
+      fetch("/api/settings/ws", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ forget: true }),
+      }).then(r => r.json()).then(r => { if (r?.state) renderStatus(r.state); }).catch(() => {});
+    }
     syncWsSwitchUI(false);
     closeChartStream(true);
     $("wsSetupMsg").className = "setup-msg ok";
-    $("wsSetupMsg").textContent = "Browser WebSocket token cleared.";
+    $("wsSetupMsg").textContent = "WebSocket token cleared.";
   };
 }
 

@@ -18,13 +18,18 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.round
 
-class LocalApiRouter(private val ctx: Context) {
+class LocalApiRouter(
+    private val ctx: Context,
+    private val onJsEvent: ((String) -> Unit)? = null
+) {
     private val db = MarketDb(ctx)
     private val syncRunner = Executors.newSingleThreadExecutor()
-    private val syncWorkerPool = Executors.newFixedThreadPool(6)
+    private val syncWorkerPool = Executors.newFixedThreadPool(8)
     private val bgPool = Executors.newCachedThreadPool()
     private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
+    private val wsFlushScheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
     private val syncRunning = AtomicBoolean(false)
+    private val pdSyncRunning = AtomicBoolean(false)
     private val histSyncRunning = AtomicBoolean(false)
     @Volatile private var instNeedsRefresh = false
 
@@ -37,8 +42,10 @@ class LocalApiRouter(private val ctx: Context) {
     private val candles = ConcurrentHashMap<String, List<Bar>>()
     private val prevHl = ConcurrentHashMap<String, PrevHl>()
     private val ltp = ConcurrentHashMap<String, Double>()
+    private val livePrevClose = ConcurrentHashMap<String, Double>()
     private val scorePeaks = ConcurrentHashMap<String, MutableMap<String, Double>>()
     private val optCache = ConcurrentHashMap<String, Pair<Long, JSONObject>>()
+    private val wsDirty = ConcurrentHashMap<String, JSONObject>()
 
     @Volatile private var lastCandleSync: String? = null
     @Volatile private var lastLtpSync: String? = null
@@ -48,6 +55,30 @@ class LocalApiRouter(private val ctx: Context) {
     @Volatile private var pdLoaded: Int = 0
     @Volatile private var pdTotal: Int = 0
     @Volatile private var pdError: String? = null
+    @Volatile private var wsStatus: String = "idle"
+    @Volatile private var wsError: String? = null
+
+    private val wsClient = UpstoxWsClient(
+        onStatus = { st, err ->
+            wsStatus = st
+            wsError = err
+            emitWsStatus()
+        },
+        onTicks = { curTsMs, ticks ->
+            val prov = upstoxProvider
+            val keyMap = prov?.keyToSymbol ?: emptyMap()
+            for ((ik, t) in ticks) {
+                val sym = keyMap[ik] ?: continue
+                ltp[sym] = t.ltp
+                if (t.cp != null && t.cp > 0.0) livePrevClose[sym] = t.cp
+                wsDirty[sym] = JSONObject().apply {
+                    put("ltp", round(t.ltp * 100.0) / 100.0)
+                    put("ltt", if (t.ltt > 0L) t.ltt else curTsMs)
+                    if (t.cp != null && t.cp > 0.0) put("cp", round(t.cp * 100.0) / 100.0)
+                }
+            }
+        }
+    )
 
     init {
         initProvider()
@@ -56,9 +87,36 @@ class LocalApiRouter(private val ctx: Context) {
 
     fun shutdown() {
         scheduler.shutdownNow()
+        wsFlushScheduler.shutdownNow()
+        wsClient.shutdown()
         syncRunner.shutdownNow()
         syncWorkerPool.shutdownNow()
         bgPool.shutdownNow()
+    }
+
+    fun setWsLifecyclePaused(paused: Boolean) {
+        wsClient.setLifecyclePaused(paused)
+    }
+
+    private fun isWsEnabled(): Boolean = db.getKv("ws_enabled") == "1"
+    private fun wsToken(): String = (db.getKv("ws_token") ?: "").trim()
+
+    private fun emitWsStatus() {
+        val j = JSONObject().apply {
+            put("status", wsStatus)
+            put("enabled", isWsEnabled())
+            put("error", wsError ?: JSONObject.NULL)
+            put("count", if (mode == "upstox") keys.size else 0)
+        }.toString()
+        onJsEvent?.invoke("window.__onAndroidWsStatus && window.__onAndroidWsStatus($j);")
+    }
+
+    private fun applyWsConfig() {
+        val enabled = isWsEnabled() && mode == "upstox"
+        val tok = wsToken()
+        val kList = if (enabled) keys.values.toList() else emptyList()
+        wsClient.configure(enabled, tok, kList)
+        emitWsStatus()
     }
 
     private fun loadWatchlistCsv(): List<String> {
@@ -83,7 +141,7 @@ class LocalApiRouter(private val ctx: Context) {
         var initErr: String? = null
         var client: UpstoxClient? = null
         if (targetMode == "upstox") {
-            client = UpstoxClient(token, 10.0)
+            client = UpstoxClient(token, 15.0)
             val (cachedMap, _, stale) = client.loadCachedInstruments(db, fno)
             mapped = cachedMap
             needsRefresh = stale
@@ -117,10 +175,12 @@ class LocalApiRouter(private val ctx: Context) {
             candles.clear()
             candles.putAll(restoredCandles)
             ltp.clear()
+            livePrevClose.clear()
             scorePeaks.clear()
             prevHl.clear()
             prevHl.putAll(cachedPd)
             optCache.clear()
+            wsDirty.clear()
             pdTotal = loaded.size
             pdLoaded = loaded.count { cachedPd.containsKey(it) }
             lastCandleSync = null
@@ -129,6 +189,7 @@ class LocalApiRouter(private val ctx: Context) {
             tokenError = null
             pdError = null
         }
+        applyWsConfig()
     }
 
     private fun refreshInstrumentsIfNeeded() {
@@ -165,6 +226,7 @@ class LocalApiRouter(private val ctx: Context) {
                     } catch (_: Exception) {
                     }
                 }
+                applyWsConfig()
             }
         } catch (e: Exception) {
             if (symbols.isEmpty()) lastError = "Instrument load error: ${e.message ?: e.javaClass.simpleName}"
@@ -203,6 +265,22 @@ class LocalApiRouter(private val ctx: Context) {
     private var lastSyncedBucket: Int = -1
 
     private fun startScheduler() {
+        wsFlushScheduler.scheduleAtFixedRate({
+            try {
+                if (wsDirty.isEmpty()) return@scheduleAtFixedRate
+                val snap = JSONObject()
+                val it = wsDirty.keys.toList()
+                for (sym in it) {
+                    val v = wsDirty.remove(sym) ?: continue
+                    snap.put(sym, v)
+                }
+                if (snap.length() > 0) {
+                    onJsEvent?.invoke("window.__onAndroidWsTicks && window.__onAndroidWsTicks(${snap});")
+                }
+            } catch (_: Exception) {
+            }
+        }, 500, 500, TimeUnit.MILLISECONDS)
+
         syncRunner.submit {
             if (mode == "upstox") refreshInstrumentsIfNeeded()
             if (mode != "upstox" || isFetchEnabled()) fullSync()
@@ -255,7 +333,7 @@ class LocalApiRouter(private val ctx: Context) {
             val ex = prevHl[sym]
             if (ex == null || ex.forDate != today.toString()) {
                 try {
-                    val daily = if (mode == "upstox" && prov != null) prov.daily(curKey, 12) else mockProvider.daily(sym)
+                    val daily = if (mode == "upstox" && prov != null) prov.daily(curKey, 5) else mockProvider.daily(sym)
                     for (b in daily.reversed()) {
                         val d = Instant.ofEpochSecond(b.ts).atZone(MarketDb.IST).toLocalDate()
                         if (d.isBefore(today)) {
@@ -272,24 +350,74 @@ class LocalApiRouter(private val ctx: Context) {
         }
     }
 
-    private fun syncLtp() {
-        if (mode == "upstox" && !isFetchEnabled()) return
+    private fun syncLtp(force: Boolean = false) {
+        if (mode == "upstox" && !isFetchEnabled() && !force) return
+        if (mode == "upstox" && !force && wsClient.isConnected() && livePrevClose.size >= (symbols.size * 0.8).toInt()) {
+            return
+        }
         val syms = symbols
         if (syms.isEmpty() || tokenError != null) return
         val prov = upstoxProvider
         try {
-            val q = if (mode == "upstox" && prov != null) {
-                prov.ltp(syms.mapNotNull { keys[it] })
+            if (mode == "upstox" && prov != null) {
+                val (q, prevC) = prov.ltpWithPrevClose(syms.mapNotNull { keys[it] })
+                ltp.putAll(q)
+                livePrevClose.putAll(prevC)
             } else {
-                mockProvider.ltp(syms)
+                ltp.putAll(mockProvider.ltp(syms))
             }
-            ltp.putAll(q)
             lastLtpSync = MarketDb.nowIsoIst()
             lastError = null
         } catch (e: TokenRejectedError) {
             tokenError = e.message; lastError = e.message
         } catch (e: Exception) {
             lastError = "ltp: ${e.message}"
+        }
+    }
+
+    private fun syncPrevDayOnly(force: Boolean = false) {
+        if (!pdSyncRunning.compareAndSet(false, true)) return
+        try {
+            val prov = upstoxProvider
+            val syms = symbols
+            val kmap = keys
+            pdTotal = syms.size
+            val todo = syms.filter { s ->
+                val today = sessionDate(s)
+                val ex = prevHl[s]
+                force || ex == null || ex.forDate != today.toString()
+            }
+            val tasks = todo.map { s ->
+                Callable {
+                    if (tokenError != null) return@Callable
+                    val today = sessionDate(s)
+                    val curKey = kmap[s] ?: s
+                    try {
+                        val daily = if (mode == "upstox" && prov != null) prov.daily(curKey, 5) else mockProvider.daily(s)
+                        for (b in daily.reversed()) {
+                            val d = Instant.ofEpochSecond(b.ts).atZone(MarketDb.IST).toLocalDate()
+                            if (d.isBefore(today)) {
+                                prevHl[s] = PrevHl(today.toString(), d.toString(), b.high, b.low, b.close)
+                                pdLoaded = syms.count { sym ->
+                                    val sd = sessionDate(sym).toString()
+                                    prevHl[sym]?.forDate == sd
+                                }
+                                return@Callable
+                            }
+                        }
+                    } catch (e: TokenRejectedError) {
+                        tokenError = e.message; pdError = e.message
+                    } catch (e: Exception) {
+                        pdError = "$s: ${e.message}"
+                    }
+                }
+            }
+            if (tasks.isNotEmpty()) syncWorkerPool.invokeAll(tasks)
+            pdLoaded = syms.count { sym -> prevHl[sym]?.forDate == sessionDate(sym).toString() }
+            if (mode == "upstox") savePrevCache()
+            bgPool.submit { persistTodaySnapshot() }
+        } finally {
+            pdSyncRunning.set(false)
         }
     }
 
@@ -301,14 +429,16 @@ class LocalApiRouter(private val ctx: Context) {
             if (mode == "upstox") refreshInstrumentsIfNeeded()
             val syms = symbols
             val kmap = keys
-            val tasks = syms.map { s -> Callable { syncOneSymbol(s, kmap[s] ?: s, true) } }
+            // Step 1 (<0.3s): Fast batch LTP + exact previous close so % Chg is accurate immediately
+            syncLtp(force = true)
+            // Step 2 (~14s): Sync 5m intraday candles first (without waiting for 218 daily() calls)
+            val tasks = syms.map { s -> Callable { syncOneSymbol(s, kmap[s] ?: s, fetchPd = false) } }
             syncWorkerPool.invokeAll(tasks)
             lastCandleSync = MarketDb.nowIsoIst()
             pdTotal = syms.size
-            pdLoaded = syms.count { prevHl.containsKey(it) }
-            if (mode == "upstox") savePrevCache()
-            if (tokenError == null) syncLtp()
-            if (tokenError == null) persistTodaySnapshot()
+            // Step 3: Fill only missing 1-day PD High/Low for current session
+            syncPrevDayOnly(force = false)
+            if (tokenError == null) bgPool.submit { persistTodaySnapshot() }
         } catch (_: Exception) {
         } finally {
             syncRunning.set(false)
@@ -419,7 +549,12 @@ class LocalApiRouter(private val ctx: Context) {
             put("pd_loaded", pdLoaded)
             put("pd_total", pdTotal)
             put("pd_error", pdError ?: JSONObject.NULL)
-            put("syncing", syncRunning.get())
+            put("syncing", syncRunning.get() || pdSyncRunning.get())
+            put("pd_syncing", pdSyncRunning.get())
+            put("has_ws_token", wsToken().isNotEmpty())
+            put("ws_enabled", isWsEnabled())
+            put("ws_status", wsStatus)
+            put("ws_error", wsError ?: JSONObject.NULL)
         }
     }
 
@@ -567,6 +702,40 @@ class LocalApiRouter(private val ctx: Context) {
                     }.toString()
                 }
 
+                path == "/api/settings/sync_pd" -> {
+                    syncRunner.submit { syncPrevDayOnly(force = true) }
+                    200 to JSONObject().apply {
+                        put("ok", true)
+                        put("message", "Syncing 1-day previous data…")
+                        put("state", buildStateJson())
+                    }.toString()
+                }
+
+                path == "/api/settings/ws" -> {
+                    val forget = body.optBoolean("forget", false)
+                    if (forget) {
+                        db.setKv("ws_token", "")
+                        db.setKv("ws_enabled", "0")
+                    } else {
+                        if (body.has("token")) {
+                            val tok = body.optString("token").trim()
+                            if (tok.isNotEmpty()) db.setKv("ws_token", tok)
+                        }
+                        if (body.has("enabled")) {
+                            val en = body.optBoolean("enabled", false)
+                            if (en && wsToken().isEmpty()) {
+                                return 400 to """{"ok":false,"error":"Save a WebSocket token first."}"""
+                            }
+                            db.setKv("ws_enabled", if (en) "1" else "0")
+                        }
+                    }
+                    applyWsConfig()
+                    200 to JSONObject().apply {
+                        put("ok", true)
+                        put("state", buildStateJson())
+                    }.toString()
+                }
+
                 path == "/api/settings/upstox" -> {
                     val tok = body.optString("token").trim()
                     val (ok, msg) = UpstoxClient.validateToken(tok)
@@ -624,9 +793,12 @@ class LocalApiRouter(private val ctx: Context) {
                     val nowTs = System.currentTimeMillis() / 1000L
                     for (s in symbols) {
                         val bars = candles[s] ?: emptyList()
-                        val ph = prevHl[s]
+                        val curSessDay = if (bars.isNotEmpty()) Instant.ofEpochSecond(bars.last().ts).atZone(MarketDb.IST).toLocalDate().toString() else ""
+                        val rawPh = prevHl[s]
+                        val ph = if (rawPh != null && (curSessDay.isEmpty() || rawPh.forDate == curSessDay)) rawPh else null
                         val px = ltp[s]
-                        val analyzed = AnalysisEngine.analyzeBars(s, bars, ph, null, px, true, cs, ce)
+                        val livePc = livePrevClose[s]
+                        val analyzed = AnalysisEngine.analyzeBars(s, bars, ph, null, px, true, cs, ce, livePc)
                         if (analyzed != null) {
                             val cbSide = if (analyzed.isNull("cb")) null else analyzed.optString("cb")
                             val pdBrk = if (analyzed.isNull("pd_break")) null else analyzed.optString("pd_break")
@@ -634,9 +806,8 @@ class LocalApiRouter(private val ctx: Context) {
                             val closed = bars.filter { nowTs >= it.ts + 300L }
                             val lastBarTs = closed.lastOrNull()?.ts ?: bars.lastOrNull()?.ts
                             val cbTs = if (analyzed.isNull("cb_ts")) null else analyzed.optLong("cb_ts")
-                            val sessDay = if (bars.isNotEmpty()) Instant.ofEpochSecond(bars.last().ts).atZone(MarketDb.IST).toLocalDate().toString() else ""
-                            if (sessDay.isNotEmpty()) {
-                                val peakMap = scorePeaks.getOrPut(sessDay) { ConcurrentHashMap() }
+                            if (curSessDay.isNotEmpty()) {
+                                val peakMap = scorePeaks.getOrPut(curSessDay) { ConcurrentHashMap() }
                                 val curScore = round(max(peakMap[s] ?: 0.0, analyzed.optDouble("gradual_score", 0.0)) * 100.0) / 100.0
                                 peakMap[s] = curScore
                                 analyzed.put("gradual_score", curScore)
@@ -650,11 +821,15 @@ class LocalApiRouter(private val ctx: Context) {
                             analyzed.put("candles", bars.size)
                             rows.add(analyzed)
                         } else {
+                            val pcVal = ph?.close ?: livePc
+                            val pctVal = if (px != null && pcVal != null && pcVal > 0.0) round((px - pcVal) / pcVal * 10000.0) / 100.0 else null
                             rows.add(JSONObject().apply {
                                 put("symbol", s)
                                 put("ltp", px?.let { round(it * 100) / 100 } ?: JSONObject.NULL)
                                 put("prev_high", ph?.let { round(it.high * 100) / 100 } ?: JSONObject.NULL)
                                 put("prev_low", ph?.let { round(it.low * 100) / 100 } ?: JSONObject.NULL)
+                                put("prev_close", pcVal?.let { round(it * 100) / 100 } ?: JSONObject.NULL)
+                                put("chg_pct", pctVal ?: JSONObject.NULL)
                                 put("cb", JSONObject.NULL); put("pd_break", JSONObject.NULL); put("first_break", JSONObject.NULL)
                                 put("logic_status", "missed"); put("gradual_score", 0.0); put("candles", 0)
                             })
@@ -684,10 +859,13 @@ class LocalApiRouter(private val ctx: Context) {
                         syncOneSymbol(sym, curKey, fetchPd = !prevHl.containsKey(sym))
                     }
                     val bars = candles[sym] ?: emptyList()
-                    val ph = prevHl[sym]
+                    val curSessDay = if (bars.isNotEmpty()) Instant.ofEpochSecond(bars.last().ts).atZone(MarketDb.IST).toLocalDate().toString() else ""
+                    val rawPh = prevHl[sym]
+                    val ph = if (rawPh != null && (curSessDay.isEmpty() || rawPh.forDate == curSessDay)) rawPh else null
                     val px = ltp[sym]
+                    val livePc = livePrevClose[sym]
                     val (cs, ce) = cbWindowFromPrefs(prefs)
-                    val meta = AnalysisEngine.analyzeBars(sym, bars, ph, null, px, true, cs, ce)
+                    val meta = AnalysisEngine.analyzeBars(sym, bars, ph, null, px, true, cs, ce, livePc)
                     meta?.put("ltp", meta.opt("close"))
                     val sessionStartTs = bars.firstOrNull()?.ts
                     var outBars = bars

@@ -64,7 +64,8 @@ object AnalysisEngine {
         livePx: Double? = null,
         requireClosedCb: Boolean = false,
         cbStartMins: Int = 9 * 60 + 15,
-        cbEndMins: Int = 10 * 60
+        cbEndMins: Int = 10 * 60,
+        livePrevClose: Double? = null
     ): JSONObject? {
         val bars = if (cutoffMin != null) {
             val cap = max(cutoffMin, 5)
@@ -158,7 +159,7 @@ object AnalysisEngine {
             else -> "missed"
         }
 
-        val baseRef = pc ?: dayOpen
+        val baseRef = pc ?: livePrevClose ?: dayOpen
         val eodPct = if (baseRef != 0.0) r2((lastC - baseRef) / baseRef * 100.0) else null
         val openPct = if (dayOpen != 0.0) r2((lastC - dayOpen) / dayOpen * 100.0) else null
 
@@ -210,7 +211,7 @@ object AnalysisEngine {
             put("low", r2(bars.minOf { it.low }))
             put("prev_high", ph?.let { r2(it) } ?: JSONObject.NULL)
             put("prev_low", pl?.let { r2(it) } ?: JSONObject.NULL)
-            put("prev_close", pc?.let { r2(it) } ?: JSONObject.NULL)
+            put("prev_close", (pc ?: livePrevClose)?.let { r2(it) } ?: JSONObject.NULL)
             put("first_high", fh?.let { r2(it) } ?: JSONObject.NULL)
             put("first_low", fl?.let { r2(it) } ?: JSONObject.NULL)
             put("first_side", firstSide ?: JSONObject.NULL)
@@ -237,6 +238,7 @@ object AnalysisEngine {
             put("open_pct", openPct ?: JSONObject.NULL)
             put("post10_pct", post10Pct ?: JSONObject.NULL)
             put("post15_pct", post15Pct ?: JSONObject.NULL)
+            put("c15", c15?.let { r2(it) } ?: JSONObject.NULL)
             put("gradual_score", gradualScore)
             put("bars", bars.size)
         }
