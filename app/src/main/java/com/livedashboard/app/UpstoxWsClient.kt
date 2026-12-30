@@ -30,16 +30,20 @@ class UpstoxWsClient(
     companion object {
         private const val AUTH_URL = "https://api.upstox.com/v3/feed/market-data-feed/authorize"
 
-        private val wsHttp = OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.MILLISECONDS)
-            .pingInterval(25, TimeUnit.SECONDS)
-            .build()
+        private val wsHttp by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(0, TimeUnit.MILLISECONDS)
+                .pingInterval(25, TimeUnit.SECONDS)
+                .build()
+        }
 
-        private val authHttp = OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
-            .build()
+        private val authHttp by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .build()
+        }
 
         // Zero-dependency Protobuf wire decoder for Upstox MarketDataFeedV3 FeedResponse
         private fun readVarint(buf: ByteArray, start: Int): Pair<Long, Int> {
@@ -314,7 +318,7 @@ class UpstoxWsClient(
                         try {
                             val (curTs, ticks) = decodeFeedResponse(bytes.toByteArray())
                             if (ticks.isNotEmpty()) onTicks(curTs, ticks)
-                        } catch (_: Exception) {
+                        } catch (_: Throwable) {
                         }
                     }
 
@@ -334,7 +338,7 @@ class UpstoxWsClient(
                 connecting = false
                 connected = false
                 onStatus("error", e.message)
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 connecting = false
                 connected = false
                 onStatus("error", e.message ?: "WS auth error")

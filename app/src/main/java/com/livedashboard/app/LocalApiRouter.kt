@@ -13,6 +13,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -80,9 +81,16 @@ class LocalApiRouter(
         }
     )
 
-    init {
+    private val started = AtomicBoolean(false)
+
+    fun start() {
+        if (!started.compareAndSet(false, true)) return
         initProvider()
         startScheduler()
+    }
+
+    fun emitCurrentWsStatus() {
+        emitWsStatus()
     }
 
     fun shutdown() {
@@ -277,13 +285,16 @@ class LocalApiRouter(
                 if (snap.length() > 0) {
                     onJsEvent?.invoke("window.__onAndroidWsTicks && window.__onAndroidWsTicks(${snap});")
                 }
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
         }, 500, 500, TimeUnit.MILLISECONDS)
 
         syncRunner.submit {
-            if (mode == "upstox") refreshInstrumentsIfNeeded()
-            if (mode != "upstox" || isFetchEnabled()) fullSync()
+            try {
+                if (mode == "upstox") refreshInstrumentsIfNeeded()
+                if (mode != "upstox" || isFetchEnabled()) fullSync()
+            } catch (_: Throwable) {
+            }
         }
         scheduler.scheduleAtFixedRate({
             try {
@@ -294,9 +305,11 @@ class LocalApiRouter(
                 nextSyncAt = nxt.toString()
                 if (marketOpen(now) && tokenError == null && (mode != "upstox" || isFetchEnabled()) && curBucket != lastSyncedBucket && now.second >= 5) {
                     lastSyncedBucket = curBucket
-                    syncRunner.submit { fullSync() }
+                    syncRunner.submit {
+                        try { fullSync() } catch (_: Throwable) {}
+                    }
                 }
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
         }, 15, 15, TimeUnit.SECONDS)
     }
@@ -375,13 +388,14 @@ class LocalApiRouter(
         }
     }
 
-    private fun syncPrevDayOnly(force: Boolean = false) {
+    private fun syncPrevDayOnly(force: Boolean = false, persist: Boolean = true) {
         if (!pdSyncRunning.compareAndSet(false, true)) return
         try {
             val prov = upstoxProvider
             val syms = symbols
             val kmap = keys
             pdTotal = syms.size
+            val doneCnt = AtomicInteger(syms.count { sym -> !force && prevHl[sym]?.forDate == sessionDate(sym).toString() })
             val todo = syms.filter { s ->
                 val today = sessionDate(s)
                 val ex = prevHl[s]
@@ -398,10 +412,7 @@ class LocalApiRouter(
                             val d = Instant.ofEpochSecond(b.ts).atZone(MarketDb.IST).toLocalDate()
                             if (d.isBefore(today)) {
                                 prevHl[s] = PrevHl(today.toString(), d.toString(), b.high, b.low, b.close)
-                                pdLoaded = syms.count { sym ->
-                                    val sd = sessionDate(sym).toString()
-                                    prevHl[sym]?.forDate == sd
-                                }
+                                pdLoaded = min(pdTotal, doneCnt.incrementAndGet())
                                 return@Callable
                             }
                         }
@@ -415,7 +426,8 @@ class LocalApiRouter(
             if (tasks.isNotEmpty()) syncWorkerPool.invokeAll(tasks)
             pdLoaded = syms.count { sym -> prevHl[sym]?.forDate == sessionDate(sym).toString() }
             if (mode == "upstox") savePrevCache()
-            bgPool.submit { persistTodaySnapshot() }
+            if (persist) bgPool.submit { persistTodaySnapshot() }
+        } catch (_: Throwable) {
         } finally {
             pdSyncRunning.set(false)
         }
@@ -437,21 +449,25 @@ class LocalApiRouter(
             lastCandleSync = MarketDb.nowIsoIst()
             pdTotal = syms.size
             // Step 3: Fill only missing 1-day PD High/Low for current session
-            syncPrevDayOnly(force = false)
+            syncPrevDayOnly(force = false, persist = false)
             if (tokenError == null) bgPool.submit { persistTodaySnapshot() }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         } finally {
             syncRunning.set(false)
         }
     }
 
+    @Synchronized
     private fun persistTodaySnapshot() {
-        val (cs, ce) = cbWindowFromPrefs()
-        val snapC = HashMap<String, List<Bar>>()
-        for ((s, b) in candles) if (b.isNotEmpty()) snapC[s] = b
-        if (snapC.isEmpty()) return
-        val latest = db.persistSessionSnapshot(snapC, prevHl) ?: return
-        AnalysisEngine.computeDayOnce(db, latest, true, cs, ce)
+        try {
+            val (cs, ce) = cbWindowFromPrefs()
+            val snapC = HashMap<String, List<Bar>>()
+            for ((s, b) in candles) if (b.isNotEmpty()) snapC[s] = b
+            if (snapC.isEmpty()) return
+            val latest = db.persistSessionSnapshot(snapC, prevHl) ?: return
+            AnalysisEngine.computeDayOnce(db, latest, true, cs, ce)
+        } catch (_: Throwable) {
+        }
     }
 
     // ---------- Prefs ----------
@@ -1167,8 +1183,8 @@ class LocalApiRouter(
 
                 else -> 404 to """{"ok":false,"error":"Unknown local endpoint: $path"}"""
             }
-        } catch (e: Exception) {
-            500 to JSONObject().apply { put("ok", false); put("error", e.message ?: "Error") }.toString()
+        } catch (e: Throwable) {
+            500 to JSONObject().apply { put("ok", false); put("error", e.message ?: e.javaClass.simpleName) }.toString()
         }
     }
 

@@ -606,9 +606,12 @@ class MockDataProvider {
         dailyMap[sym] = listOf(Bar(pdTs, base, pdH, pdL, round(base * 100) / 100, 1200000.0))
     }
 
+    @Synchronized
     fun intraday5m(sym: String): List<Bar> { buildSession(sym); return candles[sym] ?: emptyList() }
+    @Synchronized
     fun daily(sym: String): List<Bar> { buildSession(sym); return dailyMap[sym] ?: emptyList() }
 
+    @Synchronized
     fun ltp(syms: List<String>): Map<String, Double> {
         val out = hashMapOf<String, Double>()
         for (s in syms) {
